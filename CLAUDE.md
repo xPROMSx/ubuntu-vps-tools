@@ -169,7 +169,9 @@ locks before the Ubuntu Pro token prompt and any system changes. Never remove
 lock files, touch holder processes or use flock for this wait. All apt-get
 commands go through apt_run; retry at most three times only when every E: line
 is a lock error. APT_WAIT_TIMEOUT (default 1800 seconds) limits startup waiting
-and separately each apt-get command, including execution and retries. On abnormal
+and gives each apt-get command a separate budget for lock waiting and retries.
+APT's internal dpkg lock wait is disabled. Zero allows an immediate lock check
+and one attempt when free. Started package operations run to completion. On abnormal
 exit, BOOTSTRAP STOPPED identifies the stage and recovery guidance without secrets;
 preserve the existing ERR trap line and its command redaction.
 
@@ -197,7 +199,10 @@ Any argument bypasses it. Non-interactive no-argument runs still start directly.
 `--help`/`-h` show usage. `--ssh-port PORT` selects Fail2ban ports (default auto),
 not sshd listeners. `--no-upgrade` skips both package upgrades, not base
 installation, index refreshes or Pro; `--autoremove` opts into removal once after
-base installation and upgrades. `--skip-dns` preserves resolver configuration.
+base installation and upgrades, after every installed critical package is marked
+manual. A fatal dpkg-query error or failed mark records a failed check and skips
+autoremove while cache cleanup proceeds independently. Missing packages are
+skipped. `--skip-dns` preserves resolver configuration.
 `--noswap` skips
 automatic swap creation and changes no existing swap/fstab. `--nopro` is an
 informational Pro skip. Argument order is arbitrary.

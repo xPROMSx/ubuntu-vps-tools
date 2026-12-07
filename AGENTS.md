@@ -84,7 +84,10 @@ for read-only `check`. Keep these paths independent.
   enabled and confirmed during this run. `apt-get clean` clears the package cache
   after package work, including with `--no-upgrade`. The periodic autoclean is
   unchanged. Autoremove runs at most once by explicit opt-in, including with
-  `--no-upgrade`. Its default skip does not count as a warning. Unattended
+  `--no-upgrade`, after every installed critical package is marked manual.
+  A fatal dpkg-query error or failed mark records a failed check and skips
+  autoremove while cache cleanup proceeds independently. Missing packages are
+  skipped. The default skip does not count as a warning. Unattended
   upgrades remain enabled with configured update/security/ESM origins. APT timers run at 02:30
   and 02:50 Europe/Moscow, persistent and without randomized delay. The default
   timezone is Europe/Moscow and unattended reboot time is 04:38. This package
@@ -121,7 +124,9 @@ locks before the Ubuntu Pro token prompt and any system changes. Never remove
 lock files, touch holder processes or use flock for this wait. All apt-get
 commands go through apt_run; retry at most three times only when every E: line
 is a lock error. APT_WAIT_TIMEOUT (default 1800 seconds) limits startup waiting
-and separately each apt-get command, including execution and retries. On abnormal
+and gives each apt-get command a separate budget for lock waiting and retries.
+APT's internal dpkg lock wait is disabled. Zero allows an immediate lock check
+and one attempt when free. Started package operations run to completion. On abnormal
 exit, BOOTSTRAP STOPPED identifies the stage and recovery guidance without secrets;
 preserve the existing ERR trap line and its command redaction.
 
