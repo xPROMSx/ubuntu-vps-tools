@@ -15,9 +15,9 @@ SCRIPT = ROOT / "vps-bootstrap-ubuntu24.sh"
 SOURCE = SCRIPT.read_text()
 
 
-def run(code, success=True, env=None):
+def run(code, success=True, env=None, timeout=None):
     result = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
-                            env={**os.environ, **(env or {})}, cwd=ROOT)
+                            env={**os.environ, **(env or {})}, cwd=ROOT, timeout=timeout)
     assert (result.returncode == 0) == success, result.stderr
     assert "CI_SECRET_CANARY" not in result.stdout + result.stderr
     return result
@@ -602,7 +602,7 @@ pro() {
         assert len(full) == int('--no-upgrade' not in args and fail_apt != 'update')
         assert len(extra) == int(second)
         for call in full + extra:
-            for option in ('--no-remove', '-y', 'DPkg::Lock::Timeout=600',
+            for option in ('--no-remove', '-y', 'DPkg::Lock::Timeout=0',
                            'Dpkg::Options::=--force-confdef', 'Dpkg::Options::=--force-confold'):
                 assert option in call
         if extra:
@@ -638,6 +638,59 @@ pro() {
             assert 'report' not in calls and 'ssh' not in calls
             assert apt[-1].split().count(fail_apt) == 1
         print(f'PASS: APT/Pro MOCK {name}; order, upgrade/removal gates and errors')
+
+# Exercise cleanup through main, including the final failed-check exit path.
+with tempfile.TemporaryDirectory() as directory:
+    isolated = main.replace('/run/lock/vps-bootstrap-proms.lock', directory + '/lock')
+    isolated = isolated.replace('/run/vps-bootstrap-proms.XXXXXX', directory + '/state.XXXXXX')
+    removal_mocks = r'''
+dpkg-query() {
+  case " $INSTALLED_PACKAGES " in
+    *" ${@: -1} "*) printf 'install ok installed\n' ;;
+    *) return 1 ;;
+  esac
+}
+apt-mark() {
+  record "mark $*"
+  if [[ $2 == "$FAIL_MARK" ]]; then
+    printf 'apt-mark failure with CI_SECRET_CANARY\n' >&2
+    return 42
+  fi
+}
+apt-get() {
+  case " $* " in
+    *' autoremove --purge '*) record remove ;;
+    *' clean '*) record clean ;;
+  esac
+}
+'''
+    for name, opt_in, installed, failed in (
+        ('failed-single', True, 'systemd', 'systemd'),
+        ('failed-among-several', True, 'openssh-server systemd curl', 'systemd'),
+        ('several-marked', True, 'openssh-server systemd curl', ''),
+        ('all-absent', True, '', ''),
+        ('omitted-flag', False, 'systemd', ''),
+    ):
+        path = pathlib.Path(directory, name)
+        path.mkdir()
+        args = '--nopro --no-upgrade' + (' --autoremove' if opt_in else '')
+        result = run(prefix + isolated + mocks + removal_mocks + f'\nmain {args}',
+                     success=not failed,
+                     env={'APT_TEST_DIR': str(path), 'INSTALLED_PACKAGES': installed,
+                          'FAIL_MARK': failed, 'UBUNTU_PRO_TOKEN': ''})
+        marks = [f'mark manual {pkg}' for pkg in installed.split()] if opt_in else []
+        expected = marks + (['remove'] if opt_in and not failed else []) + ['clean', 'report']
+        calls = (path / 'calls').read_text().splitlines()
+        assert [c for c in calls if c.startswith('mark ') or c in ('remove', 'clean', 'report')] == expected
+        assert re.search(r'\[✓\] APT cache\s+cleaned', result.stdout)
+        assert result.returncode == int(bool(failed))
+        assert ('RESULT: FAILED' if failed else 'RESULT: SUCCESS') in result.stdout
+        if failed:
+            assert re.search(rf'FAILED CHECK: .*{failed}.*42', result.stderr)
+            assert 'autoremove skipped' in result.stderr
+        else:
+            assert 'FAILED CHECK:' not in result.stderr
+        print(f'PASS: critical package protection MOCK {name}')
 
 # A later vendor-unit repair also installs a package and needs to clean its cache.
 with tempfile.TemporaryDirectory() as directory:
@@ -1122,6 +1175,75 @@ with tempfile.TemporaryDirectory() as directory:
             assert 'Timed out after 0s waiting for apt lock' in output and 'APT_WAIT_TIMEOUT' in output
         print(f'PASS: wait MOCK {mode} {stage or "startup"}')
 
+# Exercise the real wait and retry loops together with an external apt-get double.
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory)
+    fake_apt = path / 'apt-get'
+    fake_apt.write_text(r'''#!/bin/bash
+printf 'apt\n' >> "$APT_TEST_DIR/calls"
+if [[ " $* " != *' DPkg::Lock::Timeout=0 '* ]]; then
+  printf 'E: APT internal lock wait was not disabled\n' >&2
+  exit 99
+fi
+if [[ $WAIT_MODE == race* && ! -e "$APT_TEST_DIR/raced" ]]; then
+  touch "$APT_TEST_DIR/raced"
+  printf 'E: Could not get lock /var/lib/dpkg/lock-frontend\n' >&2
+  exit 100
+fi
+if [[ $WAIT_MODE == slow ]]; then
+  trap 'echo interrupted >> "$APT_TEST_DIR/calls"; exit 99' TERM INT
+  /bin/sleep 2
+fi
+printf 'completed\n' >> "$APT_TEST_DIR/calls"
+''')
+    fake_apt.chmod(0o700)
+    integration_mock = r'''
+PATH=$APT_TEST_DIR:$PATH
+STATE_DIR=$APT_TEST_DIR
+APT_WAIT_POLL=1
+package_manager_busy() {
+  local n; n=$(grep -c '^probe' "$APT_TEST_DIR/calls" || :)
+  printf 'probe\n' >> "$APT_TEST_DIR/calls"
+  case "$WAIT_MODE:$n" in
+    held:*|release:0|deadline:0|race-release:1|race-held:[1-9]*|race-shared:0|race-shared:[2-9]*)
+      echo 'apt lock /var/lib/dpkg/lock-frontend held by unattended-upgr'
+      return 75 ;;
+  esac
+}
+sleep() {
+  printf 'wait %s\n' "$1" >> "$APT_TEST_DIR/calls"
+  SECONDS=$((SECONDS + $1))
+}
+SECONDS=0
+apt_run -y install curl
+echo next >> "$APT_TEST_DIR/calls"
+'''
+    for mode, budget, expected, success in (
+        ('free', 0, ['probe', 'apt', 'completed', 'next'], True),
+        ('release', 3, ['probe', 'wait 1', 'probe', 'apt', 'completed', 'next'], True),
+        ('held', 1, ['probe', 'wait 1', 'probe'], False),
+        ('deadline', 1, ['probe', 'wait 1', 'probe'], False),
+        ('race-release', 4, ['probe', 'apt', 'probe', 'wait 1', 'probe', 'apt', 'completed', 'next'], True),
+        ('race-held', 1, ['probe', 'apt', 'probe', 'wait 1', 'probe'], False),
+        ('race-shared', 2, ['probe', 'wait 1', 'probe', 'apt', 'probe', 'wait 1', 'probe'], False),
+        ('race-zero', 0, ['probe', 'apt'], False),
+        ('slow', 1, ['probe', 'apt', 'completed', 'next'], True),
+    ):
+        calls = path / 'calls'
+        calls.write_text('')
+        (path / 'raced').unlink(missing_ok=True)
+        started = time.monotonic()
+        result = run(prefix + integration_mock, success=success, timeout=8,
+                     env={'APT_TEST_DIR': directory, 'APT_WAIT_TIMEOUT': str(budget), 'WAIT_MODE': mode})
+        assert calls.read_text().splitlines() == expected, (mode, calls.read_text())
+        if not success:
+            assert 'APT_WAIT_TIMEOUT' in result.stderr
+        if mode.startswith('race'):
+            assert 'E: Could not get lock' in result.stderr
+        if mode == 'slow':
+            assert time.monotonic() - started > budget
+        print(f'PASS: shared APT lock budget MOCK {mode}')
+
 # Real apt_run retry policy with a mocked apt-get; the real ERR trap stays active.
 apt_mock = r'''
 STATE_DIR=$APT_RUN_DIR
@@ -1138,6 +1260,7 @@ apt-get() {
     archives) echo 'E: Could not get lock /var/cache/apt/archives/lock. It is held by process 1 (apt-get)' >&2
               echo 'E: Unable to lock directory /var/cache/apt/archives/' >&2; return 100 ;;
     release) echo "E: The repository 'http://example.invalid noble Release' does not have a Release file." >&2; return 100 ;;
+    download) echo 'E: Failed to fetch http://example.invalid/InRelease  404  Not Found' >&2; return 100 ;;
     mixed) echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1 (apt-get)' >&2
            echo 'E: Failed to fetch http://example.invalid/InRelease  404  Not Found' >&2; return 100 ;;
     silent) return 1 ;;
@@ -1147,11 +1270,12 @@ apt-get() {
 with tempfile.TemporaryDirectory() as directory:
     for name, command, plan, success, attempts in (
         ('update-lock-retry', 'apt_update', 'lists', True, 2),
-        ('install-frontend-retry', 'apt_run -o DPkg::Lock::Timeout=600 -y install curl', 'frontend', True, 2),
-        ('archives-two-retries', 'apt_run -o DPkg::Lock::Timeout=600 -y dist-upgrade', 'archives,archives', True, 3),
+        ('install-frontend-retry', 'apt_run -y install curl', 'frontend', True, 2),
+        ('archives-two-retries', 'apt_run -y dist-upgrade', 'archives,archives', True, 3),
         ('clean-archives-retry', 'apt_clean_cache', 'archives', True, 2),
         ('lock-limit', 'apt_update', 'lists,lists,lists,ok', False, 3),
         ('permanent', 'apt_update', 'release', False, 1),
+        ('download', 'apt_update', 'download', False, 1),
         ('mixed', 'apt_update', 'mixed', False, 1),
         ('no-apt-error', 'apt_run -y clean', 'silent', False, 1),
     ):
@@ -1166,10 +1290,12 @@ with tempfile.TemporaryDirectory() as directory:
         assert len(apt) == attempts, (name, lines)
         assert len([line for line in lines if line.startswith('wait ')]) == attempts
         for call in apt:
-            for option in ('Acquire::Retries=3', 'Acquire::http::Timeout=30', 'Acquire::https::Timeout=30'):
+            for option in ('DPkg::Lock::Timeout=0', 'Acquire::Retries=3',
+                           'Acquire::http::Timeout=30', 'Acquire::https::Timeout=30'):
                 assert option in call
         if command == 'apt_update':
-            assert all('APT::Update::Error-Mode=any' in c and 'DPkg::Lock::Timeout=600' in c for c in apt)
+            assert all('APT::Update::Error-Mode=any' in c for c in apt)
+        assert result.returncode == (0 if success else 1 if plan == 'silent' else 100)
         assert ('APT_RUN_OK' in output) == success
         # A retried lock error is not an abort; any final failure uses the existing ERR trap.
         assert ('ERROR at line' in output) == (not success)

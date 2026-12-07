@@ -38,7 +38,11 @@ injected while the real production DNS transaction restores actual guest files
 and restarts the service. It is not presented as a network outage integration test.
 The fast Python suite isolates argument/OS validation; it does not claim to replace
 VM integration. Fast tests also cover execution time formatting, mock APT
-cleanup, autoremove and journald policy, and simulate swap failures/idempotence,
+cleanup, autoremove and journald policy. Command doubles verify that failed
+critical package protection skips autoremove while cache cleanup and final
+failure reporting proceed. They also cover APT lock races, the shared wait and
+retry budget per command, and an apt-get double that runs past that budget.
+The suite simulates swap failures/idempotence,
 Pro skipping, reboot scheduling and diagnostic redaction. The existing production
 ShellCheck SC2004 arithmetic-index style finding is excluded explicitly. All other
 production and guest findings remain blocking.

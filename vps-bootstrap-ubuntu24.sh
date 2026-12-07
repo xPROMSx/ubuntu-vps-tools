@@ -20,7 +20,7 @@ UBUNTU_PRO_TOKEN="${UBUNTU_PRO_TOKEN:-}"
 # Keep an inherited token shell-local before any child processes run.
 export -n UBUNTU_PRO_TOKEN
 AUTO_REBOOT_TIME="${AUTO_REBOOT_TIME:-04:38}"
-# Seconds: limit for the startup wait and, separately, for each apt-get command.
+# Seconds for startup waiting and, separately, lock waits and retries per apt-get.
 APT_WAIT_TIMEOUT="${APT_WAIT_TIMEOUT:-1800}"
 APT_WAIT_POLL=5
 APT_WAIT_REPORT=30
@@ -106,7 +106,7 @@ After bootstrap, refresh keys with: sudo update-sshid-proms
 Options:
   --ssh-port PORT        SSH port(s) for fail2ban only, comma-separated. Default: auto.
   --no-upgrade           Skip both package upgrades; keep base installation, APT indexes and Pro.
-  --autoremove           Opt in to removing unused packages after upgrade.
+  --autoremove           Remove unused packages only after protecting installed critical packages.
   --skip-dns             Preserve current DNS configuration.
   --noswap               Skip automatic 1 GiB swap creation; preserve existing swap.
   --nopro                Skip Ubuntu Pro setup without changing any subscription.
@@ -120,7 +120,8 @@ Environment overrides:
   IGNORE_IPS='127.0.0.1/8 ::1 x.x.x.x'
   UBUNTU_PRO_TOKEN='your-token'
   APT_WAIT_TIMEOUT='1800'
-  Limit in seconds for startup and each apt-get command, including lock retries.
+  Limits startup waiting and, separately, lock waiting and retries per apt-get.
+  Zero allows one immediate lock check and attempt. Package operations run to completion.
 USAGE
 }
 
@@ -636,7 +637,7 @@ provision_proms_ssh_keys() {
   [[ -s /etc/ssl/certs/ca-certificates.crt ]] || prerequisites+=(ca-certificates)
   if (( ${#prerequisites[@]} )); then
     apt_update
-    apt_run -o DPkg::Lock::Timeout=600 --no-remove -y install "${prerequisites[@]}"
+    apt_run --no-remove -y install "${prerequisites[@]}"
   fi
   write_proms_key_updater > "$STATE_DIR/update-sshid-proms"
   chmod 700 "$STATE_DIR/update-sshid-proms"
@@ -750,23 +751,26 @@ PY
 
 # Wait until cloud-init (optional) and APT/dpkg locks are free, up to a limit.
 wait_package_manager() {
-  local stage="$1" scope="${2:-}" limit="${3:-$((10#$APT_WAIT_TIMEOUT))}"
-  local reason rc start=$SECONDS elapsed next_report=0 announced=0 delay changes
+  local stage="$1" scope="${2:-}" start="${3:-$SECONDS}" limit=$((10#$APT_WAIT_TIMEOUT))
+  local reason rc elapsed next_report=0 announced=0 delay changes
   while :; do
     rc=0
     reason="$(package_manager_busy "$scope")" || rc=$?
     elapsed=$((SECONDS - start))
+    changes='This command was not started.'
+    [[ -n "$CURRENT_STAGE" ]] || changes='No system changes were made.'
     if (( rc == 0 )); then
+      if (( elapsed >= limit && (limit > 0 || announced) )); then
+        die "APT_WAIT_TIMEOUT (${limit}s) expired before: $stage. $changes Re-run the bootstrap after background package work finishes."
+      fi
       (( ! announced )) || printf 'Package manager is free after %ss; continuing with: %s\n' "$elapsed" "$stage"
       return 0
     fi
-    changes='This command was not started.'
-    [[ -n "$CURRENT_STAGE" ]] || changes='No system changes were made.'
     (( rc == 75 )) || die "Cannot inspect cloud-init/APT lock state before: $stage. $changes Refusing to continue."
     if (( ! announced )); then
       printf '\nWaiting for %s before: %s\n' "$reason" "$stage"
-      printf 'Limit for this wait: %ss, checked every %ss. Worst case for a whole run: %ss at startup plus up to %ss for each apt-get command.\n' \
-        "$limit" "$APT_WAIT_POLL" "$((10#$APT_WAIT_TIMEOUT))" "$((10#$APT_WAIT_TIMEOUT))"
+      printf 'Wait budget: %ss, checked every %ss. Worst case for a whole run: %ss of startup waiting plus up to %ss of lock waiting per apt-get command.\n' \
+        "$limit" "$APT_WAIT_POLL" "$limit" "$limit"
       announced=1
       next_report=$((elapsed + APT_WAIT_REPORT))
     elif (( elapsed >= next_report )); then
@@ -782,10 +786,10 @@ wait_package_manager() {
   done
 }
 
-# Run apt-get after waiting for locks. Retry only when every apt error is a lock
-# error: locks are taken before any package change. Other errors are returned once.
+# Keep all lock waiting in the probe loop, including after a lock acquisition race.
+# Run each apt-get attempt to completion and retry only on lock-only errors.
 apt_run() {
-  local arg skip=0 command=apt-get stage rc attempt=1 start=$SECONDS remaining errors
+  local arg skip=0 command=apt-get stage rc attempt=1 start=$SECONDS errors
   local limit=$((10#$APT_WAIT_TIMEOUT))
   for arg in "$@"; do
     if (( skip )); then skip=0
@@ -797,17 +801,21 @@ apt_run() {
   export DEBIAN_FRONTEND=noninteractive
   export NEEDRESTART_MODE=a
   while :; do
-    remaining=$((limit - (SECONDS - start)))
-    (( remaining > 0 )) || remaining=0
-    wait_package_manager "$stage" '' "$remaining"
+    wait_package_manager "$stage" '' "$start"
     rc=0
-    apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+    apt-get -o DPkg::Lock::Timeout=0 \
+      -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
       "$@" 2>"$STATE_DIR/apt-stderr" || rc=$?
     cat -- "$STATE_DIR/apt-stderr" >&2 || :
     (( rc != 0 )) || return 0
     errors="$(grep '^E: ' "$STATE_DIR/apt-stderr" || :)"
     if [[ -z "$errors" ]] || (( attempt >= APT_MAX_ATTEMPTS )) ||
        grep -Ev '^E: (Could not get lock |Unable to lock |Unable to acquire the dpkg frontend lock)' <<< "$errors" >/dev/null; then
+      return "$rc"
+    fi
+    if (( SECONDS - start >= limit )); then
+      printf '\nAPT_WAIT_TIMEOUT (%ss) expired after a lock conflict during: %s; no retry will start.\n' \
+        "$limit" "$stage" >&2
       return "$rc"
     fi
     attempt=$((attempt + 1))
@@ -817,7 +825,7 @@ apt_run() {
 }
 
 apt_update() {
-  apt_run -o DPkg::Lock::Timeout=600 -o APT::Update::Error-Mode=any update
+  apt_run -o APT::Update::Error-Mode=any update
 }
 
 apt_install_base_packages() {
@@ -825,8 +833,7 @@ apt_install_base_packages() {
 
   apt_update
 
-  apt_run -o DPkg::Lock::Timeout=600 \
-    -o Dpkg::Options::="--force-confdef" \
+  apt_run -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" \
     -y install \
       python3 \
@@ -1127,13 +1134,19 @@ protect_manual_packages() {
     nftables
   )
 
-  local pkg
+  local pkg rc failed=0
   for pkg in "${pkgs[@]}"; do
     if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
-      apt-mark manual "$pkg" >/dev/null 2>&1 || true
+      rc=0
+      apt-mark manual "$pkg" >/dev/null 2>&1 || rc=$?
+      if (( rc != 0 )); then
+        fail_check "apt-mark manual failed for $pkg (exit $rc); autoremove skipped"
+        failed=1
+      fi
     fi
   done
 
+  (( ! failed )) || return 1
   pass_check "Critical installed packages marked manual where present"
 }
 
@@ -1148,18 +1161,15 @@ initial_full_upgrade() {
 
   apt_update
 
-  apt_run -o DPkg::Lock::Timeout=600 \
-    -o Dpkg::Options::="--force-confdef" \
+  apt_run -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" \
     --no-remove -y dist-upgrade
 }
 
 apt_cleanup() {
   log "APT cleanup"
-  protect_manual_packages
-
-  if [[ "$RUN_AUTOREMOVE" -eq 1 ]]; then
-    apt_run -o DPkg::Lock::Timeout=600 -y autoremove --purge
+  if [[ "$RUN_AUTOREMOVE" -eq 1 ]] && protect_manual_packages; then
+    apt_run -y autoremove --purge
   fi
   apt_clean_cache
 
@@ -1170,7 +1180,7 @@ apt_cleanup() {
 }
 
 apt_clean_cache() {
-  apt_run -o DPkg::Lock::Timeout=600 clean || return $?
+  apt_run clean || return $?
   summary_set apt_cache ok "cleaned"
 }
 
@@ -1556,7 +1566,7 @@ ensure_apt_units() {
   done
   if (( missing )); then
     log "Restore missing vendor units from the apt package"
-    apt_run -o DPkg::Lock::Timeout=600 -o Dpkg::Options::="--force-confold" \
+    apt_run -o Dpkg::Options::="--force-confold" \
       --no-remove --reinstall -y install apt || return 1
     if ! apt_clean_cache; then
       fail_check "APT cache cleanup failed after restoring vendor units"
@@ -2470,8 +2480,7 @@ main() {
   # Refresh indexes for newly enabled ESM repositories even with --no-upgrade.
   apt_update
   if [[ "$ESM_REPOS_ENABLED" -eq 1 && "$RUN_UPGRADE" -eq 1 ]]; then
-    apt_run -o DPkg::Lock::Timeout=600 \
-      -o Dpkg::Options::="--force-confdef" \
+    apt_run -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" \
       upgrade --with-new-pkgs --no-remove -y
   fi
