@@ -672,6 +672,15 @@ with tempfile.TemporaryDirectory() as directory:
     isolated = isolated.replace('/run/vps-bootstrap-proms.XXXXXX', directory + '/state.XXXXXX')
     token_mocks = r'''
 # Every mocked stage checks a real child's environment, without printing secrets.
+systemd-machine-id-setup() {
+  printf 'setup\n' >> "$APT_TEST_DIR/calls"
+  case ${MACHINE_ID_MODE:-success} in
+    success) printf '%s\n' '00112233445566778899aabbccddeeff' > "$MACHINE_ID_PATH" ;;
+    no-file) : ;;
+    fail) return 1 ;;
+    *) exit 99 ;;
+  esac
+}
 record() {
   python3 -c 'import os; assert "UBUNTU_PRO_TOKEN" not in os.environ'
   printf '%s\n' "$*" >> "$APT_TEST_DIR/calls"
@@ -727,6 +736,102 @@ final_report() {
         if prompts:
             assert trace[:3] == ['root', 'inputs', 'os']
         print(f'PASS: early Pro token MOCK {name}')
+
+# Pro attachment must initialize a missing machine ID before writing a token or attaching.
+pro_function = re.search(
+    r'^configure_ubuntu_pro\(\) \{\n.*?(?=^[a-z_]+\(\) \{|\Z)',
+    SOURCE, re.M | re.S).group().rstrip()
+with tempfile.TemporaryDirectory() as directory:
+    machine_id = pathlib.Path(directory) / 'machine-id'
+    calls = pathlib.Path(directory) / 'calls'
+    isolated_pro = pro_function.replace('/etc/machine-id', str(machine_id))
+    pro_mock = r'''
+pro_field() {
+  if [[ $1 == attached ]]; then
+    if [[ ${MOCK_PRO_ATTACHED:-false} == true ]]; then printf 'true\n'; else printf 'false\n'; fi
+  else
+    printf 'unavailable\n'
+  fi
+}
+pro() {
+  printf '%s\n' "$1" >> "$PRO_TEST_CALLS"
+  if [[ $1 == attach ]]; then
+    [[ -s "$PRO_TEST_MACHINE_ID" ]] || exit 91
+    [[ -e "$STATE_DIR/pro-attach.yaml" ]] || exit 92
+    printf 'attach\n' >> "$PRO_TEST_ORDER"
+    return 0
+  fi
+  if [[ ${MOCK_PRO_ATTACHED:-false} == true ]]; then
+    printf '{"attached":true,"services":[{"name":"esm-infra","status":"enabled"},{"name":"esm-apps","status":"enabled"},{"name":"livepatch","status":"enabled"}]}'
+  else
+    printf '{"attached":false,"services":[]}'
+  fi
+}
+systemd-machine-id-setup() {
+  printf 'setup\n' >> "$PRO_TEST_CALLS"
+  printf 'setup\n' >> "$PRO_TEST_ORDER"
+  case ${MACHINE_ID_MODE:-create} in
+    create) printf '%s\n' '00112233445566778899aabbccddeeff' > "$PRO_TEST_MACHINE_ID" ;;
+    fail) return 1 ;;
+    no-file) : ;;
+    *) exit 99 ;;
+  esac
+}
+configure_ubuntu_pro
+'''
+    def invoke_pro(name, *, existing=None, setup='create', token='CI_SECRET_CANARY',
+                   configure=True, attached=False):
+        machine_id.unlink(missing_ok=True)
+        if existing is not None:
+            machine_id.write_text(existing)
+        calls.write_text('')
+        order = pathlib.Path(directory) / 'order'
+        order.unlink(missing_ok=True)
+        state_dir = pathlib.Path(directory) / name
+        state_dir.mkdir(exist_ok=True)
+        for item in state_dir.iterdir():
+            item.unlink()
+        env = {'PRO_TEST_DIR': str(state_dir), 'PRO_TEST_CALLS': str(calls),
+               'PRO_TEST_ORDER': str(order), 'PRO_TEST_MACHINE_ID': str(machine_id),
+               'MACHINE_ID_MODE': setup, 'MOCK_PRO_ATTACHED': str(attached).lower()}
+        shell = (isolated_pro + '\n' +
+                 f'CONFIGURE_PRO={int(configure)}; UBUNTU_PRO_TOKEN={shlex.quote(token)}; '
+                 'STATE_DIR=$PRO_TEST_DIR;\n' + pro_mock)
+        shell = ("source /dev/null; trap - EXIT; "
+                 + "declare -a FAILED_CHECKS=() WARNINGS=(); declare -A SUMMARY_STATE=() SUMMARY_DETAIL=(); "
+                 + "fail_check() { printf 'FAILED CHECK: %s\\n' \"$*\" >&2; FAILED_CHECKS+=(\"$*\"); }; "
+                 + "warn() { :; }; log() { :; }; pass_check() { :; }; summary_set() { SUMMARY_STATE[$1]=$2; SUMMARY_DETAIL[$1]=$3; }; "
+                 + shell)
+        result = run(shell, env=env)
+        trace = calls.read_text().splitlines()
+        return result, trace, order.read_text().splitlines() if order.exists() else []
+
+    result, trace, order = invoke_pro('existing', existing='original-machine-id\n', token='CI_SECRET_CANARY')
+    assert 'setup' not in trace and machine_id.read_text() == 'original-machine-id\n'
+    assert trace.count('attach') == 1
+    print('PASS: existing machine-id is preserved')
+
+    for name in ('missing', 'empty'):
+        result, trace, order = invoke_pro(name, existing='' if name == 'empty' else None)
+        assert trace.count('setup') == 1 and trace.count('attach') == 1
+        assert order.index('setup') < order.index('attach')
+        assert machine_id.read_text() == '00112233445566778899aabbccddeeff\n'
+        print(f'PASS: {name} machine-id initialized before Pro attachment')
+
+    for name, setup in (('setup-failure', 'fail'), ('setup-no-file', 'no-file')):
+        result, trace, order = invoke_pro(name, setup=setup)
+        assert trace == ['status', 'setup'] and 'attach' not in trace
+        assert 'Failed to initialize machine ID before Ubuntu Pro attachment' in result.stderr
+        assert not (pathlib.Path(directory) / name / 'pro-attach.yaml').exists()
+        print(f'PASS: {name} prevents registration and attach-config creation')
+
+    for name, token, configure, attached in (
+            ('nopro', 'CI_SECRET_CANARY', False, False),
+            ('no-token', '', True, False),
+            ('already-attached', 'CI_SECRET_CANARY', True, True)):
+        result, trace, order = invoke_pro(name, token=token, configure=configure, attached=attached)
+        assert 'setup' not in trace and 'attach' not in trace and not machine_id.exists()
+        print(f'PASS: {name} skips machine-id initialization')
 
 # Exercise the real APT transaction and unit helpers with disposable paths and
 # a stateful systemctl double. No host units, APT configuration or packages change.
