@@ -1037,6 +1037,15 @@ configure_ubuntu_pro() {
       summary_set pro warn "not attached (optional)"
       return 0
     fi
+    if [[ ! -s /etc/machine-id ]]; then
+      log "Initialize missing machine ID"
+      if ! systemd-machine-id-setup || [[ ! -s /etc/machine-id ]]; then
+        unset token
+        fail_check "Failed to initialize machine ID before Ubuntu Pro attachment"
+        summary_set pro fail "Machine ID initialization failed"
+        return 0
+      fi
+    fi
     # JSON is valid YAML; keep the token out of command arguments and logs.
     printf '%s' "$token" | python3 -c 'import json,sys; json.dump({"token":sys.stdin.read()},sys.stdout)' > "$STATE_DIR/pro-attach.yaml"
     if ! pro attach --no-auto-enable --attach-config "$STATE_DIR/pro-attach.yaml"; then
