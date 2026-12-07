@@ -643,10 +643,30 @@ pro() {
 with tempfile.TemporaryDirectory() as directory:
     isolated = main.replace('/run/lock/vps-bootstrap-proms.lock', directory + '/lock')
     isolated = isolated.replace('/run/vps-bootstrap-proms.XXXXXX', directory + '/state.XXXXXX')
+    database = pathlib.Path(directory, 'dpkg')
+    database.mkdir()
+    status = database / 'status'
+    if os.geteuid() == 0:
+        status.mkdir()  # A read error even when running as root.
+    else:
+        status.touch(mode=0)
     removal_mocks = r'''
 dpkg-query() {
+  local pkg=${@: -1} wanted=install
+  if [[ $pkg == systemd ]]; then
+    case $QUERY_ERROR in
+      read) command dpkg-query --admindir="$TEST_DPKG_DB" "$@"; return $? ;;
+      fatal) printf 'install ok installed\n'
+             printf 'CI_SECRET_CANARY\n' >&2
+             return 126 ;;
+    esac
+    wanted=hold
+  fi
   case " $INSTALLED_PACKAGES " in
-    *" ${@: -1} "*) printf 'install ok installed\n' ;;
+    *" $pkg "*) printf '%s ok installed\n' "$wanted"; return 0 ;;
+  esac
+  case $pkg in
+    curl) printf 'deinstall ok config-files\n' ;;
     *) return 1 ;;
   esac
 }
@@ -660,33 +680,41 @@ apt-mark() {
 apt-get() {
   case " $* " in
     *' autoremove --purge '*) record remove ;;
+    *' autoremove '*) record remove-without-purge ;;
     *' clean '*) record clean ;;
   esac
 }
 '''
-    for name, opt_in, installed, failed in (
-        ('failed-single', True, 'systemd', 'systemd'),
-        ('failed-among-several', True, 'openssh-server systemd curl', 'systemd'),
-        ('several-marked', True, 'openssh-server systemd curl', ''),
-        ('all-absent', True, '', ''),
-        ('omitted-flag', False, 'systemd', ''),
+    for name, opt_in, installed, mark_failure, query_error, query_rc in (
+        ('failed-single', True, 'systemd', 'systemd', '', 0),
+        ('failed-among-several', True, 'openssh-server systemd curl', 'systemd', '', 0),
+        ('database-read-error', True, 'openssh-server curl', '', 'read', 2),
+        ('unexpected-query-error', True, 'openssh-server curl', '', 'fatal', 126),
+        ('several-marked', True, 'openssh-server systemd curl', '', '', 0),
+        ('none-installed', True, '', '', '', 0),
+        ('omitted-flag', False, 'systemd', '', '', 0),
     ):
         path = pathlib.Path(directory, name)
         path.mkdir()
         args = '--nopro --no-upgrade' + (' --autoremove' if opt_in else '')
+        failed = bool(mark_failure or query_rc)
         result = run(prefix + isolated + mocks + removal_mocks + f'\nmain {args}',
                      success=not failed,
                      env={'APT_TEST_DIR': str(path), 'INSTALLED_PACKAGES': installed,
-                          'FAIL_MARK': failed, 'UBUNTU_PRO_TOKEN': ''})
+                          'FAIL_MARK': mark_failure, 'QUERY_ERROR': query_error,
+                          'TEST_DPKG_DB': str(database), 'UBUNTU_PRO_TOKEN': ''})
         marks = [f'mark manual {pkg}' for pkg in installed.split()] if opt_in else []
         expected = marks + (['remove'] if opt_in and not failed else []) + ['clean', 'report']
         calls = (path / 'calls').read_text().splitlines()
-        assert [c for c in calls if c.startswith('mark ') or c in ('remove', 'clean', 'report')] == expected
+        assert [c for c in calls if c.startswith(('mark ', 'remove')) or c in ('clean', 'report')] == expected
         assert re.search(r'\[✓\] APT cache\s+cleaned', result.stdout)
-        assert result.returncode == int(bool(failed))
+        assert result.returncode == int(failed)
         assert ('RESULT: FAILED' if failed else 'RESULT: SUCCESS') in result.stdout
+        if mark_failure:
+            assert f'FAILED CHECK: apt-mark manual failed for {mark_failure} (exit 42)' in result.stderr
+        if query_rc:
+            assert f'FAILED CHECK: dpkg-query failed for systemd (exit {query_rc})' in result.stderr
         if failed:
-            assert re.search(rf'FAILED CHECK: .*{failed}.*42', result.stderr)
             assert 'autoremove skipped' in result.stderr
         else:
             assert 'FAILED CHECK:' not in result.stderr

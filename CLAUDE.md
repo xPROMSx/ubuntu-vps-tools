@@ -200,8 +200,9 @@ Any argument bypasses it. Non-interactive no-argument runs still start directly.
 not sshd listeners. `--no-upgrade` skips both package upgrades, not base
 installation, index refreshes or Pro; `--autoremove` opts into removal once after
 base installation and upgrades, after every installed critical package is marked
-manual. A failed mark records a failed check and skips autoremove while cache
-cleanup proceeds independently. `--skip-dns` preserves resolver configuration.
+manual. A fatal dpkg-query error or failed mark records a failed check and skips
+autoremove while cache cleanup proceeds independently. Missing packages are
+skipped. `--skip-dns` preserves resolver configuration.
 `--noswap` skips
 automatic swap creation and changes no existing swap/fstab. `--nopro` is an
 informational Pro skip. Argument order is arbitrary.

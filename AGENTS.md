@@ -85,8 +85,9 @@ for read-only `check`. Keep these paths independent.
   after package work, including with `--no-upgrade`. The periodic autoclean is
   unchanged. Autoremove runs at most once by explicit opt-in, including with
   `--no-upgrade`, after every installed critical package is marked manual.
-  A failed mark records a failed check and skips autoremove while cache cleanup
-  proceeds independently. The default skip does not count as a warning. Unattended
+  A fatal dpkg-query error or failed mark records a failed check and skips
+  autoremove while cache cleanup proceeds independently. Missing packages are
+  skipped. The default skip does not count as a warning. Unattended
   upgrades remain enabled with configured update/security/ESM origins. APT timers run at 02:30
   and 02:50 Europe/Moscow, persistent and without randomized delay. The default
   timezone is Europe/Moscow and unattended reboot time is 04:38. This package

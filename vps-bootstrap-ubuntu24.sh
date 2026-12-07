@@ -1134,15 +1134,24 @@ protect_manual_packages() {
     nftables
   )
 
-  local pkg rc failed=0
+  local pkg status rc failed=0
   for pkg in "${pkgs[@]}"; do
-    if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
-      rc=0
-      apt-mark manual "$pkg" >/dev/null 2>&1 || rc=$?
-      if (( rc != 0 )); then
-        fail_check "apt-mark manual failed for $pkg (exit $rc); autoremove skipped"
+    rc=0
+    status=$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null) || rc=$?
+    # For a single package, dpkg-query -W returns 1 when there is no match.
+    case "$rc" in
+      0) [[ "$status"$'\n' == *' installed'$'\n'* ]] || continue ;;
+      1) continue ;;
+      *)
+        fail_check "dpkg-query failed for $pkg (exit $rc); autoremove skipped"
         failed=1
-      fi
+        continue
+        ;;
+    esac
+    apt-mark manual "$pkg" >/dev/null 2>&1 || rc=$?
+    if (( rc != 0 )); then
+      fail_check "apt-mark manual failed for $pkg (exit $rc); autoremove skipped"
+      failed=1
     fi
   done
 
