@@ -1,257 +1,179 @@
 # Contributor and agent guidance
 
-## Scope and execution boundary
+## Scope and file map
 
-This repository initializes and maintains a personal Ubuntu VPS. The stable,
-single-file production entry point is `vps-bootstrap-ubuntu24.sh`; preserve its
-filename and keep testing complexity outside it. Read README.md (warning and owner memo), BASELINE.md,
-this guide, CLAUDE.md and tests/ci/README.md before making changes.
+Before editing, read the [warning](README.md),
+[owner memo](README.md#memo-for-the-owner), [historical baseline](BASELINE.md),
+and [CI coverage and limits](tests/ci/README.md).
 
-Supported releases are Ubuntu Server 24.04 LTS (`noble`) and 26.04 LTS
-(`resolute`). Real installation requires root, a running systemd manager,
-an active OpenSSH socket/service listener, live kernel/network facilities and
-network access for APT, public-key retrieval and the configured services.
-CI proves amd64 Cloud Image behavior; the script has no architecture gate and
-CI does not establish support for other architectures or provider setups.
-
-**Production-sensitive:** the installer changes SSH access, packages, DNS,
-firewall, timers and other system state. Never run its installation path on the
-development host or a live server without explicit authorization. Syntax checks,
-`--help` and isolated test mocks are safe validation paths. Real integration runs
-belong only in the existing disposable QEMU guests. Never remove safety checks
-or relax mandatory VM assertions to make a test pass.
-
-## Runtime contracts to preserve
-
-The Ubuntu contracts below apply to `vps-bootstrap-ubuntu24.sh`. Standalone
-`update-sshid` also supports Debian 13 (`trixie`) in addition to Ubuntu
-24.04/26.04. This does not extend bootstrap OS support. Key-only mode leaves
-SSH authorization sources unchanged; hardening verifies a single
-`.ssh/authorized_keys` in effective root `AuthorizedKeysFile`, excluding
-`authorized_keys2`. The independent OpenWrt entry point is `openwrt/passwall2-apk-repo.sh` for OpenWrt 25.12.x / APK 3
-and BusyBox ash. Read `openwrt/README.md` before changing it. Never run a real
-router install/update from development or CI. Preserve signed feeds, read-only
-checks, actual Xray runtime handling, explicit confirmation, narrow package
-plans and saved configuration/service state; do not integrate with Ubuntu.
-Validate with ash syntax, ShellCheck and `tests/openwrt` offline regressions.
-These mocks do not prove real OpenWrt behavior.
-Use the signed APK feed for `install`/ASU recovery, official GitHub Release
-APKs with SHA-256 verification for `update`, and GitHub Latest plus local state
-for read-only `check`. Keep these paths independent.
-
-- Root `/root/.ssh/authorized_keys` is exclusively managed: validated keys from
-  the configured SSH ID source, one mandatory personal Ed25519 identity and two
-  mandatory FIDO identities. Unknown/provider keys are replaced, with recovery
-  backups. The generated `/usr/local/sbin/update-sshid-proms` uses locking,
-  symlink protection, same-filesystem atomic rename and type+blob deduplication;
-  the explicit personal identity takes priority over a dynamic duplicate.
-  Download public data, never execute a remote key-installation script.
-- SSH policy requires public keys, forbids password/keyboard-interactive/empty
-  passwords and X11 forwarding, allows root key-only login, and requires only
-  `.ssh/authorized_keys` in AuthorizedKeysFile. Validate `sshd -t` and effective
-  `sshd -T`/root contexts, including the actual connection or conservative fallback.
-  Preserve ports, listener architecture and unrelated configuration. Reload an
-  active ssh.service even with ssh.socket active; do not manually start an
-  inactive socket-activated service. No active listener is a safe failure.
-- The SSH authority audit is read-only. Effective command/CA authorities or
-  hostbased/GSSAPI alternatives under AuthenticationMethods=any produce warnings,
-  not automatic disabling. Source lines are hints, not proof of active policy.
-  Same-file conditional Match notices and unavailable source diagnostics are
-  informational; neither PAM alone nor inactive source settings prove a finding.
-  Managed file ownership does not prove exclusive server-wide authentication.
-- systemd-resolved uses the managed global DNS-over-TLS drop-in and uncached
-  resolution checks. Preserve link/VPN DNS routes. Restore original resolver
-  files/symlinks on validation failure; failed runtime restart retains recovery
-  state instead of claiming a completed rollback. `--skip-dns` skips this setup.
-- UFW discovers live SSH ports/current context conservatively. An active
-  administrator firewall is audited without rewriting rules; failed validation
-  remains a failed check. Inactive activation requires safe existing rule files,
-  IPv4/IPv6 SSH allows, deny-incoming/allow-outgoing policy and the independent
-  rollback guard. Preserve routed policy and foreign firewall owners. Enabled
-  kernel forwarding with restrictive UFW routed policy warns but does not skip
-  activation; the script does not rewrite forwarding or routed defaults.
-- Fail2ban keeps the sshd jail in normal mode with systemd backend and nftables
-  multiport action. Recidive is explicitly disabled; a surviving legacy recidive
-  jail is stopped individually. Do not stop foreign jails or add recidive replacements.
-- Ubuntu Pro is optional when unattached and no token is supplied. Normal setup
-  checks attachment and available ESM/Livepatch services; it can attach using a
-  supplied token and enable supported services. `--nopro` skips setup and ignores
-  the token without changing the subscription; base package installation and
-  read-only final status reporting remain. Never log or trace credentials.
-- After key provisioning/checks/backups and swap, APT normally runs a no-remove
-  dist-upgrade before base packages and Pro setup. Refresh indexes after Pro;
-  run a no-remove upgrade with new packages only if ESM repositories were newly
-  enabled and confirmed during this run. `apt-get clean` clears the package cache
-  after package work, including with `--no-upgrade`. The periodic autoclean is
-  unchanged. Autoremove runs at most once by explicit opt-in, including with
-  `--no-upgrade`, after every installed critical package is marked manual.
-  A fatal dpkg-query error or failed mark records a failed check and skips
-  autoremove while cache cleanup proceeds independently. Missing packages are
-  skipped. The default skip does not count as a warning. Unattended
-  upgrades remain enabled with configured update/security/ESM origins. APT timers run at 02:30
-  and 02:50 Europe/Moscow, persistent and without randomized delay. The default
-  timezone is Europe/Moscow and unattended reboot time is 04:38. This package
-  reboot policy is separate from the installer’s opt-in `--reboot`.
-- Swap creation is optional/non-fatal: any active swap is preserved untouched.
-  Otherwise only ext4/XFS with at least 4 GiB free can receive a 1 GiB root:root
-  0600 `/swapfile`. Existing inactive files, symlinks and fstab entries are not
-  repaired automatically. Prepare allocated blocks, publish without overwriting,
-  unlink the temporary hard link before activation and track device/inode for
-  owned-file cleanup. Back up fstab and add one persistent entry atomically.
-  Persistence failure retains activated swap and warns; never swapoff or tune
-  swappiness. `--noswap` makes no swap/fstab changes.
-- TCP Fast Open and UDP buffers are configured; BBR/fq is conditional on kernel
-  support. Temporary IPv6 fallback is narrowly owned and cleaned on EXIT; never
-  remove administrator routes or extend this into general networking management.
-- Transactions preserve original files/symlinks until validation succeeds.
-  Incomplete recovery retains snapshots. `FAILED_CHECKS` and the existing exit
-  path determine failure; summary state is presentation only. Warnings do not
-  become failures merely because the colored summary displays them.
-- Journald uses a managed `90-proms-limits.conf` drop-in with `SystemMaxUse=128M`
-  and `SystemKeepFree=1G`. Preserve existing administrator limits and storage
-  mode. Restart journald only when the managed drop-in changes. Do not explicitly
-  vacuum journals. The final summary includes APT cache cleanup, journald status
-  and elapsed time measured after argument parsing or menu selection.
-- `--reboot` schedules one transient timer after successful main/final_report
-  and EXIT cleanup, only with reboot-required, no errors/signals/failed checks,
-  pending transaction/recovery or remaining IPv6 guard. An active fixed-name
-  timer is preserved. Scheduling failure returns non-zero with no immediate
-  reboot. No automatic installer reboot occurs without the flag. Test it only
-  with mocks; do not use it to reboot a runner or add VM reboot scenarios.
-
-After the menu and OS validation, wait read-only for cloud-init and APT/dpkg
-locks before the Ubuntu Pro token prompt and any system changes. Never remove
-lock files, touch holder processes or use flock for this wait. All apt-get
-commands go through apt_run; retry at most three times only when every E: line
-is a lock error. APT_WAIT_TIMEOUT (default 1800 seconds) limits startup waiting
-and gives each apt-get command a separate budget for lock waiting and retries.
-APT's internal dpkg lock wait is disabled. Zero allows an immediate lock check
-and one attempt when free. Started package operations run to completion. On abnormal
-exit, BOOTSTRAP STOPPED identifies the stage and recovery guidance without secrets;
-preserve the existing ERR trap line and its command redaction.
-
-Ubuntu Pro token input occurs once after root/input/OS validation, before bootstrap
-work. Keep inherited tokens shell-local from startup; never export them to early
-APT children. Empty/EOF input skips attachment without a later prompt. Pro status,
-attachment and service activation stay after the initial upgrade/base packages;
-already attached systems never reattach even with a pre-collected token.
-
-APT update activation captures all five units, including the unattended-upgrades
-shutdown helper, and removes persistent/runtime masks before enabling it.
-The existing apt-timers transaction verifies exact enabled/active state on
-rollback, preserves running APT workers, and retains recovery files on failure.
-
-## Standalone SSH updater reliability
-
-Only menu option 2 waits before key updates: cloud-init running, POSIX/fcntl
-APT/dpkg locks or transitional SSH unit states, at most 300 seconds with 5-second
-checks. Missing cloud-init/lock files are skipped; unreadable state fails safely.
-No active SSH unit is a wait condition in the same window; timeout refuses
-before keys and reports unchanged authentication settings. Preserve keys-before-hardening order.
-Retry only unconfirmed listeners (Python status 75) and post-reload activity,
-at most five attempts two seconds apart; never retry malformed/context errors.
-Key download uses three curl retries with a two-second delay and the same TLS limits.
-Preserve both ss flag sets. Keep sanitized diagnostics on failure, suppress
-successful ss stderr, and never publish endpoints, PIDs or key bodies.
-Both options finish with actual key/configuration state and fresh base/root SSH
-password settings. The summary prepares the runtime directory without die and
-uses unknown on failure; it is disk configuration, not proof of external access.
-Presentation flags must not change finish_update recovery decisions or exit codes.
-TTY color is disabled whenever NO_COLOR is set. Offline reliability tests do not
-prove VM behavior; harness failures are distinct from production regressions.
-
-## CLI and subsystem reading
-
-With no arguments and TTY stdin/stdout, a one-shot menu selects the existing
-Pro/reboot flags before system changes; exit/EOF performs no installation.
-Any argument bypasses it. Non-interactive no-argument runs still start directly.
-
-| Option | Contract |
+| Entry point | Scope |
 | --- | --- |
-| `--help`, `-h` | Usage only. |
-| `--ssh-port PORT` | Fail2ban port selection, not sshd listener reconfiguration; default auto. |
-| `--no-upgrade` | Skip both package upgrades, not base packages, index refreshes or Pro. |
-| `--autoremove` | Explicit package-removal opt-in once after base packages and upgrades. |
-| `--skip-dns` | Preserve existing resolver configuration. |
-| `--noswap` | Skip automatic swap creation; preserve existing swap. |
-| `--nopro` | Informational Pro setup skip, no token prompt or attachment changes. |
-| `--reboot` | Request the gated 30-second transient reboot timer. |
+| [vps-bootstrap-ubuntu24.sh](vps-bootstrap-ubuntu24.sh) | Stable single-file installer for Ubuntu Server 24.04 LTS (noble) and 26.04 LTS (resolute). Keep its name and keep test machinery outside it. |
+| [update-sshid](update-sshid) | Standalone SSH keys and hardening menu for those Ubuntu releases and Debian 13 (trixie). Debian support applies only here. |
+| [openwrt/passwall2-apk-repo.sh](openwrt/passwall2-apk-repo.sh) | Independent PassWall2 manager for OpenWrt 25.12.x, APK 3 and BusyBox ash. Follow the [OpenWrt guide](openwrt/README.md). |
 
-Read the relevant functions and their generated configuration/updater before any
-subsystem edit. For SSH, firewall, DNS, packages/Pro/timers, swap or rollback,
-also read `tests/ci/basic.py`, `tests/ci/guest.sh` and the CI coverage document;
-for CI changes read `.github/workflows/ci.yml` and `tests/ci/vm.py` as well.
-Keep AGENTS.md and CLAUDE.md technically consistent in the same PR.
+The bootstrap requires root, live systemd and OpenSSH service/socket listeners,
+kernel and networking facilities, and network access for APT, public keys and
+services. CI exercises amd64 Cloud Images. Preserve the exact OS gate and
+absence of an architecture gate.
 
-## Validation and privacy
+Run integration only in the existing disposable QEMU guests. Never run the
+installer on the development host. A live install requires explicit authorization.
+Keep host firewall, networking and services out of tests and never reboot a runner.
+Use syntax, help and isolated mocks locally. Keep all safety checks and mandatory
+guest assertions.
+Never install or update on a real router from development or CI.
 
-Run from the repository root:
+## Bootstrap order and recovery
 
-```bash
-bash -n vps-bootstrap-ubuntu24.sh
-bash -n tests/ci/guest.sh
-shellcheck --exclude=SC2004 vps-bootstrap-ubuntu24.sh
-shellcheck tests/ci/guest.sh
-python3 tests/ci/basic.py
-python3 tests/ci/test_commit_metadata.py
-git diff --check
-```
+1. Parse arguments or offer the one-shot Pro/reboot menu only with no arguments
+   and TTY stdin/stdout. Exit/EOF changes nothing. Noninteractive no-argument
+   runs start directly. Any argument bypasses the menu. `--help`/`-h` shows usage.
+2. Validate root, inputs and the exact version/codename. Wait read-only for
+   cloud-init and APT/dpkg locks before the single Pro token prompt or system
+   changes. Preserve lock files and holder processes. Use the existing flock
+   only for bootstrap serialization, then create private temporary state.
+3. Provision and check keys with recovery backups, prepare optional swap, run
+   the no-remove dist-upgrade, install base packages, probe connectivity and set
+   the timezone, then configure Pro. Refresh indexes after Pro and run
+   `upgrade --with-new-pkgs --no-remove` only if ESM repositories were newly enabled
+   and confirmed in this run. Finish APT cleanup before systemd/SSH validation,
+   DNS, sysctl, unattended updates, UFW, Fail2ban and journald.
+4. Report actual results before EXIT cleanup. Preserve `FAILED_CHECKS`, the
+   existing exit path, and the ERR trap with command redaction. On abnormal exit
+   retain the secret-free `BOOTSTRAP STOPPED` stage and recovery guidance. Summary
+   state is presentation only and warnings retain their severity.
+5. `--reboot` opts into one fixed-name 30-second transient timer after successful
+   main/report and complete EXIT cleanup, with reboot-required and no errors,
+   signals, failed checks, pending transaction/recovery or IPv6 guard. Preserve
+   an active timer. Scheduling failure is non-zero. Use only the timer to request
+   the reboot and test the flag only with mocks.
 
-CI jobs are `Basic checks`, `OpenWrt offline checks`, `Ubuntu 24.04 VM`,
-`Ubuntu 26.04 VM` and `Required`. Basic checks also run `bash -n update-sshid`,
-`shellcheck update-sshid`, `python3 tests/ci/test_update_sshid.py`,
-`python3 tests/ci/test_sshid_incident.py` and `python3 tests/ci/test_sshid_reliability.py`.
-OpenWrt offline checks run `busybox ash -n openwrt/passwall2-apk-repo.sh`,
-`shellcheck -s sh openwrt/passwall2-apk-repo.sh` and
-`python3 -m unittest discover -s tests/openwrt -p 'test_*.py'`. Each VM runs
-`python3 tests/ci/vm.py` with its release argument. The VM jobs run only on a
-manual `workflow_dispatch` (release `both`, `24.04` or `26.04`) or a pushed `v*`
-tag, not on pull requests or main pushes.
+Preserve original files and allowed symlinks until validation and runtime activation
+succeed. Use the same listener helper for SSH rollback. DNS/Fail2ban restart
+failure returns non-zero and retains recovery snapshots and transaction state.
+Keep UFW's independent activation guard alongside file rollback. Reuse the
+existing transactions and preserve recovery data for incomplete rollback.
 
-Basic tests isolate CLI/OS validation, swap failure/idempotence simulations,
-diagnostic redaction, Pro skipping and mocked reboot scheduling. They are not
-system integration. Existing QEMU jobs checksum-verify official current Ubuntu
-24.04/26.04 amd64 images, run the exact checked-out HEAD with full upgrade, validate real
-SSH/DoT/kernel/UFW/Fail2ban/update/swap state, rerun, reboot and rerun again.
-DNS rollback injection is labelled simulation with real file/service recovery.
-Перед релизом и после изменений vps-bootstrap-ubuntu24.sh запускайте VM-тесты вручную (Actions, CI, Run workflow).
-VM-тесты в CI всегда используют KVM, когда доступен, с явным предупреждением при откате на TCG.
-The CI udev rule grants the runner user KVM device access without changing its
-firewall, networking or services. These tests do not prove provider
-networking, XFS activation, paid Pro attachment or real FIDO authentication.
-Guest-only test SSH authority is an expected audit warning; its key is not added
-to managed authorized_keys. Only sanitized diagnostics are artifacts.
+## SSH and keys
 
-Keep tokens, private keys, operational addresses/allowlists, subscription data
-and raw private configurations out of commits, docs, PR bodies and test logs.
-Public SSH keys are not private keys, but do not duplicate their bodies here.
-Report existing confidentiality concerns privately; changing production values
-or rotating a discovered credential needs a separate authorized decision.
+- Manage root's `authorized_keys` exclusively with validated public data from the
+  configured SSH ID source, one required personal Ed25519 identity and two
+  required FIDO identities. Back up replaced provider/unknown keys for console
+  recovery. Preserve ownership/modes, symlink checks, locking, same-filesystem
+  atomic replacement and type+blob deduplication with personal identity priority
+  in generated `/usr/local/sbin/update-sshid-proms`. Execute only local updater code
+  and retrieve public data from the key source.
+- Hardening requires key-only root login, disables password, keyboard-interactive
+  and empty-password authentication and X11 forwarding, and restricts effective
+  root `AuthorizedKeysFile` to `.ssh/authorized_keys` alone. Use `sshd -t` and effective
+  `sshd -T` base/root contexts including the live connection or conservative fallback.
+  Preserve ports, unrelated settings and listener architecture. Reload an active
+  `ssh.service` even with `ssh.socket` active. Leave inactive socket-activated services
+  inactive and fail safely if no listener can be confirmed.
+- The read-only authority audit warns on effective command/CA authorities and
+  hostbased/GSSAPI alternatives under `AuthenticationMethods=any`. Preserve them.
+  Source lines are hints. Conditional Match notices and missing source diagnostics
+  are informational. PAM alone is insufficient for a finding. Distinguish managed
+  file ownership from server-wide authentication.
+- Standalone key-only mode preserves authorization sources. Only menu option 2
+  waits before keys, then hardens after updating them. Poll every five seconds for
+  up to 300 seconds for cloud-init, POSIX/fcntl APT/dpkg locks and active, settled SSH
+  units. Skip missing cloud-init/lock files, fail on unreadable state, and on
+  timeout refuse before updating keys and report unchanged authentication settings.
+  Retry only unconfirmed listeners (status 75) or post-reload activity, at most
+  five attempts two seconds apart. Preserve both `ss` flag sets, failure redaction
+  and quiet stderr on success. Keep TLS limits and three curl retries two seconds apart.
+- Both updater modes report actual key/config state and fresh base/root password
+  settings from disk. Prepare the summary runtime directory without `die` and
+  report unknown if it fails. External access requires separate verification.
+  Disable TTY color whenever `NO_COLOR` is set. Keep `finish_update` recovery and
+  exit status independent of presentation.
 
-Personal IP addresses must not be stored in the repository; pass your own addresses at run time through the IGNORE_IPS variable.
+## Packages and system settings
 
-## Git and historical references
+- Route every `apt-get` through `apt_run`. Disable APT's internal dpkg lock wait and
+  retry only if every `E:` line is a lock error, with at most three attempts.
+  `APT_WAIT_TIMEOUT` (1800 seconds by default) sets the startup wait and separate
+  lock-wait/retry budgets per command. Zero permits an immediate check and one
+  attempt if free. Let started package operations finish.
+- Keep inherited Pro tokens shell-local from startup and out of child APT
+  environments, traces and logs. Protect token attachment files. Empty/EOF skips
+  attachment without a repeat prompt. Attach only when unattached and a token is
+  supplied. A missing token on an unattached host is an optional warning. Enable
+  available ESM/Livepatch services and distinguish unavailability from failure.
+  `--nopro` skips prompt/setup and token use while preserving the subscription,
+  base packages and read-only final reporting.
+- `--no-upgrade` skips both upgrades while preserving install, refreshes and Pro.
+  `--autoremove` enables one removal pass after packages/upgrades, even with
+  `--no-upgrade`. Mark installed critical packages manual first, skipping missing
+  ones. Fatal dpkg-query or mark failures fail the check and skip removal. The
+  default skip is informational. Always keep independent `apt-get clean` and
+  preserve periodic autoclean.
+- Preserve unattended update/security/ESM origins, persistent 02:30/02:50
+  Europe/Moscow timers without randomized delay, and the 04:38 unattended reboot
+  time, independent of the installer's `--reboot`. The default timezone is
+  Europe/Moscow. Capture all five APT units,
+  including the unattended-upgrades shutdown helper. Unmask persistent/runtime
+  masks before activation. Verify exact enabled/active rollback state, preserve
+  running APT workers, and retain recovery files if restoration fails.
+- Keep the managed global systemd-resolved DoT drop-in, uncached verification
+  and more-specific link/VPN routes. Restore original resolver files/symlinks on
+  validation failure. `--skip-dns` preserves the existing resolver setup. Keep TCP
+  Fast Open/UDP buffers and conditional BBR/fq. Clean only the bootstrap-owned
+  temporary IPv6 fallback on EXIT and leave administrator routes intact.
+- Audit active UFW without rewriting rules and retain validation failures. For
+  inactive activation require safe rule files, conservative live SSH discovery,
+  IPv4/IPv6 SSH allows, deny incoming/allow outgoing, and the independent guard.
+  Preserve foreign firewall owners, forwarding and routed policy. If forwarding
+  is enabled with restrictive routed policy, warn and continue activation. `--ssh-port PORT`
+  selects Fail2ban ports (default auto) and leaves sshd ports alone. Keep the sshd
+  jail in normal mode with systemd/nftables multiport. Keep recidive disabled, stop
+  only a surviving legacy recidive jail, and leave foreign jails untouched.
+- Swap is optional and nonfatal. Preserve active swap and leave existing inactive
+  files, symlinks and fstab entries for manual review. Only ext4/XFS with at least
+  4 GiB free qualifies for a 1 GiB root:root 0600 `/swapfile`. Allocate before
+  publishing without overwrite, unlink its temporary hard link before activation,
+  and track device/inode for cleanup. Back up fstab and append one entry atomically.
+  Warn and retain active swap if persistence fails. Avoid swapoff and swappiness
+  changes. `--noswap` leaves swap and fstab untouched.
+- Manage journald via `90-proms-limits.conf` with `SystemMaxUse=128M` and
+  `SystemKeepFree=1G`. Preserve administrator limits and storage mode, restart only
+  on managed changes and avoid vacuuming. The summary reports APT cache cleanup,
+  journald status and time elapsed since argument parsing or menu selection.
 
-Use main plus a feature branch and reviewed PR; no implicit merge, release,
-settings changes, force push or published-history rewrite. Preserve BASELINE.md
-as an immutable historical reference. It describes the original import, not the
-evolving main script.
-The source repositories ShadowRocket-Rules and 3x-ui-pro are strictly read-only.
+## PassWall2
 
-Set identity locally before committing, never globally. Maintainer names are
-`Proms` or `xPROMSx` with the exact approved public GitHub noreply address in
-`tests/ci/check_commit_metadata.py`. Other contributors use accepted public
-GitHub noreply identities; conventional web/bot identities have narrow rules.
-Review author, committer, commit messages and attribution trailers before push;
-do not fabricate attribution or expose private contact details. Address syntax
-is a privacy convention, not cryptographic account ownership or authentication.
+Keep [source and package plans](openwrt/README.md#sources-and-package-plans)
+independent. Use the signed feed for `install` and ASU recovery, an official
+GitHub Release APK with SHA-256 verification for `update`, and GitHub Latest
+plus local state for read-only `check`. Preserve actual Xray runtime detection,
+narrow plans, explicit confirmation, and [configuration and service recovery](openwrt/README.md#preservation-and-verification).
 
-The checker validates only trusted full base/head SHA PR ranges (maximum 1000
-new commits), fails on shallow/missing history and redacts rejected identity
-values. Push events intentionally skip historical identity validation. Basic
-checks invoke its synthetic regression suite. Existing `CI / Required` depends
-only on Basic checks and OpenWrt offline checks; the VM jobs are not part of it
-and do not run on PRs or main pushes. Basic checks still run the scope rule
-`tests/openwrt/ci_scope.py`, but its `ubuntu_vm` output is no longer used by
-any job. Passing `CI / Required` is a contributor requirement, not
-a claim that repository protection currently enforces those status contexts.
+## Validation, privacy and Git
+
+- Before subsystem edits read the affected functions and generated files,
+  [basic mocks](tests/ci/basic.py), [guest assertions](tests/ci/guest.sh) and
+  [CI coverage](tests/ci/README.md). For CI/Git changes also read the
+  [workflow](.github/workflows/ci.yml), [VM driver](tests/ci/vm.py),
+  [metadata checker](tests/ci/check_commit_metadata.py) and
+  [checker tests](tests/ci/test_commit_metadata.py).
+- Run the relevant workflow checks locally and `git diff --check`. Keep the
+  bootstrap's existing ShellCheck SC2004 exclusion as the sole exception.
+  Require Basic checks, OpenWrt offline checks and their Required aggregation.
+  Use [OpenWrt offline tests](openwrt/README.md#tests) for router changes. Keep
+  [VM triggers, exact-HEAD coverage, KVM/TCG fallback and evidence limits](tests/ci/README.md)
+  as documented. Run hosted VM tests manually after bootstrap changes and before
+  release. Distinguish offline simulations and harness errors from runtime evidence.
+- Keep credentials, private keys, key bodies, operational addresses/allowlists,
+  private contacts, subscription data and private configs out of commits, docs,
+  PRs and logs. Publish only sanitized diagnostics. Pass personal IP addresses at
+  runtime via `IGNORE_IPS`. Discuss privacy findings privately and obtain separate
+  authorization for production value changes or credential rotation.
+- Use a feature branch from current main and a reviewed draft PR. Get explicit
+  approval for merge, release, settings changes or any force push/history rewrite.
+  Preserve the immutable baseline and treat ShadowRocket-Rules and 3x-ui-pro as
+  read-only. Set Git identity repo-locally and verify author, committer, message
+  and attribution trailers before push. Use the exact approved public noreply
+  address for Proms or xPROMSx, and the other permitted formats in the checker.
+  Follow the [PR metadata range and privacy rules](tests/ci/README.md).

@@ -4,7 +4,7 @@ The standalone script supports OpenWrt 25.12.x, APK 3, BusyBox ash and
 firewall4. It is derived from version 4.0.3 of
 [xPROMSx/ShadowRocket-Rules/passwall2-apk-repo.sh](https://github.com/xPROMSx/ShadowRocket-Rules/blob/e690dfcaaee2bfc80e4ba1ab4643aba49aa899aa/passwall2-apk-repo.sh)
 and retains GPL-3.0-only; see [COPYING](COPYING). The original repository is
-read-only. Follow the [download instructions](../README.md#openwrt-passwall2-apk-manager)
+read-only. Follow the [download instructions](../README.md#memo-for-the-owner)
 to download to a temporary file, check ash syntax and then replace the local
 `/root/passwall2-apk-repo.sh`; downloading does not execute it.
 
