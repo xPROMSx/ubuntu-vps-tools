@@ -388,7 +388,7 @@ with tempfile.TemporaryDirectory() as directory:
     isolated = main.replace('/run/lock/vps-bootstrap-proms.lock', str(lock))
     isolated = isolated.replace('/run/vps-bootstrap-proms.XXXXXX', directory + '/state.XXXXXX')
     mocks = ''.join(f'{name}() {{ :; }}; ' for name in '''
-        install_vps_tools refresh_nginx_policy validate_inputs check_os flock provision_proms_ssh_keys migrate_legacy_backups
+        configure_ubuntu_archives install_vps_tools refresh_nginx_policy validate_inputs check_os flock provision_proms_ssh_keys migrate_legacy_backups
         check_root_authorized_keys configure_swap initial_full_upgrade apt_install_base_packages
         configure_bootstrap_ipv4_fallback set_timezone apt_update apt_cleanup
         check_systemd_manager configure_ssh configure_resolved configure_sysctl
@@ -502,6 +502,7 @@ validate_inputs() { record inputs; }
 check_os() { record os; }
 # Startup wait is recorded; per-command waits inside apt_run are no-ops here.
 wait_package_manager() { [[ ${2:-} != cloud-init ]] || record startup-wait; }
+configure_ubuntu_archives() { record archives; }
 provision_proms_ssh_keys() { record keys; }
 migrate_legacy_backups() { record backups; }
 check_root_authorized_keys() { record key-check; }
@@ -612,7 +613,7 @@ pro() {
             install = next(c for c in apt if ' install ' in c)
             assert 'ubuntu-pro-client' in install
             assert calls.index('key-check') < calls.index('swap') < calls.index(apt[0])
-            assert calls[calls.index('os') + 1] == 'startup-wait' and calls.index('startup-wait') < calls.index('keys')
+            assert calls[calls.index('os') + 1] == 'startup-wait' and calls.index('startup-wait') < calls.index('archives') < calls.index('keys')
             if full:
                 assert calls.index(full[0]) < calls.index(install)
             assert calls.index(install) < calls.index('network') < calls.index('timezone')
@@ -1422,3 +1423,52 @@ def run(*args):
             assert devices == [str(new)] and not old.exists()
             assert tab.read_text() == original.replace(str(old), str(new))
     print('PASS: isolated SWAP replacement and swapoff rollback simulation')
+
+# Exercise the actual planner and transaction on disposable source files only.
+for series in ('noble', 'resolute'):
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        apt = root / 'apt'
+        parts = apt / 'sources.list.d'
+        parts.mkdir(parents=True)
+        target = parts / 'ubuntu.sources'
+        legacy = apt / 'sources.list'
+        vendor = ('Types: deb\nURIs: https://packages.example.invalid/deb/production\n'
+                  'Suites: generic\nComponents: main\n')
+        target.write_text(vendor + '\nTypes: deb\nURIs: http://mirror.example.invalid/apt/ru.archive.ubuntu.com/ubuntu\n'
+                          f'Suites: {series} {series}-updates {series}-security {series}-backports\n'
+                          'Components: main restricted universe multiverse\n')
+        legacy.write_text(f'deb http://us.archive.ubuntu.com/ubuntu {series} main\n'
+                          f'deb [signed-by=/etc/vendor.gpg] https://vendor.invalid/ubuntu {series} main\n')
+        original = (target.read_bytes(), legacy.read_bytes())
+        function = re.search(r'^configure_ubuntu_archives\(\) \{\n.*?^\}', SOURCE, re.M | re.S).group()
+        function = function.replace('/etc/apt', str(apt)).replace('/etc/ssl/certs/ca-certificates.crt', str(legacy))
+        function = function.replace('/usr/share/keyrings/ubuntu-archive-keyring.gpg', str(legacy))
+        code = prefix + function + r'''
+STATE_DIR=$(mktemp -d "$FIXTURE/run.XXXXXX")
+trap finish EXIT
+dpkg() { echo amd64; }
+backup_file() { :; }
+apt_run() {
+  [[ "$*" == '-o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=false update' ]] || exit 88
+  [[ $FAIL_INDEX == 0 ]]
+}
+configure_ubuntu_archives
+'''
+        env = {'FIXTURE': directory, 'VERSION_CODENAME': series, 'FAIL_INDEX': '1'}
+        result = run(code, success=False, env=env)
+        assert 'Rollback completed: apt-sources' in result.stdout
+        assert (target.read_bytes(), legacy.read_bytes()) == original
+        env['FAIL_INDEX'] = '0'
+        run(code, env=env)
+        content = target.read_text()
+        assert vendor in content and 'mirror.example.invalid' not in content
+        assert f'URIs: https://archive.ubuntu.com/ubuntu/\nSuites: {series} {series}-updates {series}-backports\n' in content
+        assert f'URIs: https://security.ubuntu.com/ubuntu/\nSuites: {series}-security\n' in content
+        assert content.count('Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg') == 2
+        assert legacy.read_text().startswith('# Disabled by vps-tools:')
+        assert '\ndeb [signed-by=/etc/vendor.gpg]' in legacy.read_text()
+        before = target.stat().st_ino, legacy.stat().st_ino
+        run(code, env=env)
+        assert before == (target.stat().st_ino, legacy.stat().st_ino)
+        print('PASS: official archive migration, vendor preservation, rollback and repeat', series)

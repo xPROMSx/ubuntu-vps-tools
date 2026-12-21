@@ -33,7 +33,7 @@ Never install or update on a real router from development or CI.
    cloud-init and APT/dpkg locks before the single Pro token prompt or system
    changes. Preserve lock files and holder processes. Use the existing flock
    only for bootstrap serialization, then create private temporary state.
-3. Provision and check keys with recovery backups, prepare optional swap, run
+3. On amd64 normalize Ubuntu mirrors after the lock and before provisioning keys. Keep third-party repositories and verify APT indexes before committing the file transaction. Preserve other architectures. Provision and check keys with recovery backups, prepare optional swap, run
    the no-remove dist-upgrade, install base packages, probe connectivity and set
    the timezone, then configure Pro. Refresh indexes after Pro and run
    `upgrade --with-new-pkgs --no-remove` only if ESM repositories were newly enabled

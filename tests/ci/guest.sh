@@ -109,6 +109,11 @@ print('PASS: bootstrap result; warnings explicitly classified:',len(warnings))
 PY
 }
 verify() {
+  local sources=/etc/apt/sources.list.d/ubuntu.sources
+  grep -Fxq 'URIs: https://archive.ubuntu.com/ubuntu/' "$sources"
+  grep -Fxq 'URIs: https://security.ubuntu.com/ubuntu/' "$sources"
+  [[ $(grep -Fxc 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$sources") -eq 2 ]]
+  echo 'PASS: official Ubuntu archives and keyring'
   local effective
   # A real SSH connection activates ssh.service after reboot before sshd -T.
   # shellcheck disable=SC2016 # Evaluated remotely.
@@ -178,7 +183,7 @@ verify() {
   echo 'PASS: real SSH/DoT/sysctl/UFW/Fail2ban/timers/Pro/dpkg state'
 }
 snapshot() {
-  sha256sum /etc/fstab /root/.ssh/authorized_keys /etc/ssh/sshd_config /etc/default/ufw /etc/ufw/user.rules \
+  sha256sum /etc/apt/sources.list.d/ubuntu.sources /etc/fstab /root/.ssh/authorized_keys /etc/ssh/sshd_config /etc/default/ufw /etc/ufw/user.rules \
     /etc/ufw/user6.rules /etc/ssh/sshd_config.d/00-proms-hardening.conf \
     /etc/systemd/resolved.conf.d/90-proms-dot.conf /etc/sysctl.d/99-proms-network.conf \
     /etc/fail2ban/fail2ban.local /etc/fail2ban/jail.d/sshd.local \

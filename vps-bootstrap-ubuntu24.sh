@@ -602,6 +602,15 @@ rollback_transaction() {
         return 1
       fi
       ;;
+    apt-sources)
+      for i in "${!TX_FILES[@]}"; do
+        if [[ -e "$STATE_DIR/tx-$i" ]]; then
+          cmp -s -- "$STATE_DIR/tx-$i" "${TX_FILES[$i]}" || return 1
+        else
+          [[ ! -e "${TX_FILES[$i]}" && ! -L "${TX_FILES[$i]}" ]] || return 1
+        fi
+      done
+      ;;
     apt-timers) restore_apt_units || return 1 ;;
   esac
   commit_transaction
@@ -611,9 +620,9 @@ rollback_transaction() {
 begin_stage() {
   CURRENT_STAGE="$1"
   if [[ -t 1 ]]; then
-    local labels=('' 'SSH-ключи' 'Проверка ключей и резервных копий' 'SWAP' 'Обновление Ubuntu' 'Базовые пакеты' 'Сеть и часовой пояс' 'Ubuntu Pro' 'Обновления ESM и очистка APT' 'Защита SSH' 'DNS-over-TLS' 'Настройка сети' 'Автообновления' 'UFW' 'Fail2ban' 'Системный журнал' 'Итоговая проверка')
+    local labels=('' 'Репозитории Ubuntu' 'SSH-ключи' 'Проверка ключей и резервных копий' 'SWAP' 'Обновление Ubuntu' 'Базовые пакеты' 'Сеть и часовой пояс' 'Ubuntu Pro' 'Обновления ESM и очистка APT' 'Защита SSH' 'DNS-over-TLS' 'Настройка сети' 'Автообновления' 'UFW' 'Fail2ban' 'Системный журнал' 'Итоговая проверка')
     STAGE_NUMBER=$(( ${STAGE_NUMBER:-0} + 1 ))
-    printf '\n  [%02d/16] %s\n  ----------------------------------------------------------\n' "$STAGE_NUMBER" "${labels[$STAGE_NUMBER]:-$1}"
+    printf '\n  [%02d/17] %s\n  ----------------------------------------------------------\n' "$STAGE_NUMBER" "${labels[$STAGE_NUMBER]:-$1}"
   fi
 }
 
@@ -1035,6 +1044,139 @@ apt_run() {
     printf '\nAPT lock was taken by another process during: %s; waiting and retrying (attempt %s of %s)\n' \
       "$stage" "$attempt" "$APT_MAX_ATTEMPTS"
   done
+}
+
+# Prepare only changed files. Keep third-party records, including ones in mixed files.
+plan_ubuntu_archives() {
+  python3 - "$1" "$2" "$VERSION_CODENAME" "$3" <<'PY'
+import pathlib, re, sys
+from urllib.parse import urlsplit
+
+root, stage = map(pathlib.Path, sys.argv[1:3])
+series, scheme = sys.argv[3:]
+parts = root / 'sources.list.d'
+target = parts / 'ubuntu.sources'
+key = '/usr/share/keyrings/ubuntu-archive-keyring.gpg'
+suites = {series + s for s in ('', '-updates', '-security', '-backports')}
+components = {'main','restricted','universe','multiverse'}
+source_packages = False
+
+def official(uri, suite, areas, signed):
+    if not suite or not suites.intersection(suite) or not set(areas).intersection(components):
+        return False
+    if signed and signed != key:
+        return False
+    def mirror(value):
+        u = urlsplit(value)
+        return (u.hostname in ('archive.ubuntu.com','security.ubuntu.com','mirrors.ubuntu.com')
+                or (u.hostname or '').endswith('.archive.ubuntu.com')
+                or u.path.rstrip('/').endswith('/ubuntu'))
+    if not (signed == key or all(map(mirror, uri))):
+        return False
+    if not set(suite) <= suites or not set(areas) <= components:
+        sys.exit('Mixed Ubuntu suites or components; sources unchanged')
+    return True
+
+def deb822(block):
+    global source_packages
+    values = {}
+    last = ''
+    for line in block.splitlines():
+        if line.startswith('#'):
+            continue
+        if line[:1].isspace() and last:
+            values[last] += ' ' + line.strip()
+        elif ':' in line:
+            name, value = line.split(':', 1)
+            last = name.lower()
+            values[last] = value.strip()
+    if values.get('enabled','yes').lower() in ('no','false','0'):
+        return block
+    types = values.get('types','').split()
+    if 'deb' not in types or not official(values.get('uris','').split(),
+            values.get('suites','').split(), values.get('components','').split(),
+            values.get('signed-by','')):
+        return block
+    source_packages |= 'deb-src' in types
+    return '\n'.join(l for l in block.splitlines() if l.startswith('#'))
+
+def legacy(line):
+    match = re.match(r'^\s*deb\s+(?:\[([^\]]*)\]\s+)?(\S+)\s+(\S+)\s+(.+)', line.partition('#')[0])
+    if match:
+        opts, uri, suite, areas = match.groups()
+        signed = re.search(r'(?:^|\s)signed-by=(\S+)', opts or '', re.I)
+        if official([uri], [suite], areas.split(), signed[1] if signed else ''):
+            return '# Disabled by vps-tools: ' + line
+    return line
+
+if parts.is_symlink() or not parts.is_dir():
+    sys.exit('Invalid APT sources directory')
+paths = {root / 'sources.list', target}
+paths.update(p for p in parts.iterdir() if re.fullmatch(r'[\w.-]+\.(list|sources)',p.name,re.ASCII))
+original, changed = {}, {}
+for path in sorted(paths):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        sys.exit('Unsupported APT source file; no changes made')
+    raw = path.read_bytes() if path.exists() else b''
+    original[path] = raw
+    text = raw.decode('utf-8','surrogateescape')
+    if path.suffix == '.list':
+        updated = ''.join(map(legacy, text.splitlines(keepends=True)))
+    else:
+        blocks = re.split(r'\n[ \t]*\n+', text)
+        kept = list(map(deb822, blocks))
+        updated = text if blocks == kept else '\n\n'.join(b.rstrip('\n') for b in kept if b.strip())
+        if updated and updated != text:
+            updated += '\n'
+    changed[path] = updated
+
+def stanza(host, names):
+    types = 'deb deb-src' if source_packages else 'deb'
+    return (f'Types: {types}\nURIs: {scheme}://{host}.ubuntu.com/ubuntu/\nSuites: {names}\n'
+            f'Components: main restricted universe multiverse\nSigned-By: {key}\n')
+
+rest = changed[target].rstrip('\n')
+changed[target] = ((rest + '\n\n' if rest else '') +
+                   stanza('archive', f'{series} {series}-updates {series}-backports') + '\n' +
+                   stanza('security', f'{series}-security'))
+with (stage / 'paths').open('w') as out:
+    for path, value in changed.items():
+        data = value.encode('utf-8','surrogateescape')
+        if original[path] != data:
+            (stage / path.name).write_bytes(data)
+            print(path, file=out)
+PY
+}
+
+configure_ubuntu_archives() {
+  local arch stage="$STATE_DIR/archives" scheme=https path tmp
+  local -a paths
+  arch=$(dpkg --print-architecture)
+  if [[ "$arch" != amd64 ]]; then
+    summary_set archives info "Исходные репозитории сохранены ($arch)"
+    return 0
+  fi
+  [[ -s /usr/share/keyrings/ubuntu-archive-keyring.gpg ]] || die "Ubuntu archive keyring missing"
+  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || scheme=http
+  mkdir -m 700 "$stage"
+  plan_ubuntu_archives /etc/apt "$stage" "$scheme"
+  mapfile -t paths < "$stage/paths"
+  if (( ${#paths[@]} )); then
+    begin_transaction apt-sources "${paths[@]}"
+    for path in "${paths[@]}"; do
+      tmp=$(mktemp "${path%/*}/.ubuntu-sources.XXXXXX")
+      if ! { if [[ -e "$path" ]]; then cp -p -- "$path" "$tmp"; else chmod 644 "$tmp"; fi; } ||
+         ! cat "$stage/${path##*/}" > "$tmp" || ! mv -Tf -- "$tmp" "$path"; then
+        rm -f -- "$tmp"
+        die "Не удалось записать источники Ubuntu"
+      fi
+    done
+  fi
+  log "Ubuntu: $scheme://archive.ubuntu.com + $scheme://security.ubuntu.com"
+  apt_run -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=false update ||
+    die "Не удалось обновить индексы APT. Проверь ошибки источников выше."
+  if (( ${#paths[@]} )); then commit_transaction; fi
+  summary_set archives ok "archive.ubuntu.com / security.ubuntu.com"
 }
 
 apt_update() {
@@ -2561,6 +2703,7 @@ final_summary() {
       fi
     done <<'ROWS'
 os OS
+archives Архив Ubuntu
 swap Swap
 upgrade System upgrade
 apt_cache APT cache
@@ -2740,6 +2883,8 @@ main() {
   flock -n 9 || die "Another bootstrap instance is running"
   STATE_DIR="$(mktemp -d /run/vps-bootstrap-proms.XXXXXX)"
   chmod 700 "$STATE_DIR"
+  begin_stage "Ubuntu archives"
+  configure_ubuntu_archives
   begin_stage "SSH key provisioning"
   provision_proms_ssh_keys
   install_vps_tools
