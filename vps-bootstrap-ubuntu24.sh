@@ -240,11 +240,16 @@ install_vps_tools() {
 
 swap_console() (
   trap - EXIT
+  manage_swap
+)
+
+manage_swap() {
   require_root
   check_os
   exec 9>/run/lock/vps-bootstrap-proms.lock || return 1
   flock -n 9 || die "Другая операция уже выполняется"
-  local choice confirm active target
+  local choice confirm active target SWAP_BYTES=0 SWAP_LABEL=''
+  local -A SUMMARY_STATE=() SUMMARY_DETAIL=()
   while :; do
     printf '\n============================================================\n                     УПРАВЛЕНИЕ SWAP\n============================================================\n'
     swapon --show=NAME,SIZE,USED || return 1
@@ -290,7 +295,7 @@ swap_console() (
       fi
     fi
   done
-)
+}
 
 # Alternate names so an active swap inode never has to be renamed or unlinked.
 replace_swap() {
@@ -2527,7 +2532,33 @@ final_summary() {
         fail) token='[✗]'; color="$red" ;;
         *) token='[i]'; color="$cyan" ;;
       esac
-      printf ' %s%s%s %-22s %s\n' "$color" "$token" "$reset" "$label" "$detail"
+      if [[ -t 1 ]]; then
+        case "$detail" in
+          'not recorded') detail='Нет результата' ;;
+          'existing swap preserved') detail='Сохранён существующий SWAP' ;;
+          'skipped by --noswap') detail='Создание пропущено' ;;
+          *' GiB active; persistent') detail="${detail%% *} ГиБ, автоподключение включено" ;;
+          'upgrade and cleanup completed') detail='Система обновлена' ;;
+          cleaned) detail='Очищен' ;;
+          *' managed keys validated') detail="Проверено ключей: ${detail%% *}" ;;
+          'root key-only authentication active') detail='Пароль отключён, вход по ключу' ;;
+          'no additional root SSH authority detected') detail='Дополнительных источников нет' ;;
+          'DoT configured; DNS resolution verified') detail='DoT настроен, DNS работает' ;;
+          'active; existing rules preserved') detail='Активен, правила сохранены' ;;
+          'active; SSH access allowed') detail='Активен, SSH разрешён' ;;
+          'sshd active; recidive disabled') detail='Защита SSH включена' ;;
+          attached) detail='Подключён' ;;
+          'not attached (optional)') detail='Не подключён' ;;
+          'skipped by --nopro') detail='Подключение пропущено' ;;
+          'limit 128 MiB') detail='Лимит 128 МиБ' ;;
+          required) detail='Нужна перезагрузка' ;;
+          'not required') detail='Перезагрузка не требуется' ;;
+        esac
+        local LC_ALL=C.UTF-8
+        printf ' %s%s%s %s%*s%s\n' "$color" "$token" "$reset" "$label" "$((24 - ${#label}))" '' "$detail"
+      else
+        printf ' %s%s%s %-22s %s\n' "$color" "$token" "$reset" "$label" "$detail"
+      fi
     done <<'ROWS'
 os OS
 swap Swap
