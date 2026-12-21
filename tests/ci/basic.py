@@ -34,7 +34,7 @@ for ports in ("auto", "ssh", "22", "1,65535", "022"):
     run(prefix + f"parse_args --ssh-port {ports}; validate_inputs")
 for ports in ("0", "65536", "22,", "-1", "bad"):
     run(prefix + f"parse_args --ssh-port '{ports}'; validate_inputs", success=False)
-for value in ("00:00", "23:59", "04:38"):
+for value in ("00:00", "23:59", "03:13"):
     run(prefix + f"AUTO_REBOOT_TIME={value}; validate_inputs")
 for value in ("24:00", "1:00", "00:60"):
     run(prefix + f"AUTO_REBOOT_TIME={value}; validate_inputs", success=False)
@@ -174,11 +174,12 @@ begin_transaction() { echo ACTIVATION_REACHED; exit 0; }
 # directory. No real mkswap/swapon or host configuration writes are performed.
 swap = re.search(r"^configure_swap\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
 cases = (
+    ("size3", "swap_size 5; FREE=5368709120", "ok", "3 GiB active; persistent"),
     ("create", "", "ok", "1 GiB active; persistent"),
     ("xfs", "FS=xfs", "ok", "1 GiB active; persistent"),
     ("active", "ACTIVE=/dev/zram0", "info", "existing swap preserved"),
     ("noswap", "parse_args --noswap", "info", "skipped by --noswap"),
-    ("space", "FREE=4294967295", "warn", "less than 4 GiB free"),
+    ("space", "FREE=3221225471", "warn", "need 1 GiB plus 2 GiB free"),
     ("filesystem", "FS=btrfs", "warn", "unsupported filesystem"),
     ("mkswap", "FAIL_MKSWAP=1", "warn", "creation/activation failed"),
     ("swapon", "FAIL_SWAPON=1", "warn", "creation/activation failed"),
@@ -209,10 +210,10 @@ swapon() {
 }
 findmnt() { printf '%s\n' "$FS"; }
 df() { printf 'Avail\n%s\n' "$FREE"; }
-fallocate() { printf allocated > "${@: -1}"; }
+fallocate() { [[ $2 == "$SWAP_BYTES" ]] || exit 99; printf allocated > "${@: -1}"; }
 chown() { :; }
 stat() {
-  if [[ ${2:-} == '%s:%u:%g:%a' ]]; then printf '1073741824:0:0:600\n';
+  if [[ ${2:-} == '%s:%u:%g:%a' ]]; then printf '%s:0:0:600\n' "$SWAP_BYTES";
   else command stat "$@"; fi
 }
 rm() {
@@ -330,7 +331,7 @@ cases = (
     ('pending-transaction', 'TX_SERVICE=dns', 0, False),
     ('pending-files', 'TX_FILES=(config)', 0, False),
     ('incomplete-recovery', 'TX_RECOVERY_INCOMPLETE=1', 0, False),
-    ('not-required', 'rm "$REBOOT_TEST_DIR/required"', 0, False),
+    ('not-required', 'rm -f "$REBOOT_TEST_DIR/required"', 0, True),
     ('schedule-failure', 'FAIL_SCHEDULE=1', 1, True),
 )
 with tempfile.TemporaryDirectory() as directory:
@@ -371,8 +372,6 @@ systemd-run() {
             again = run(code, env={'REBOOT_TEST_DIR': str(path)})
             assert 'existing timer preserved' in again.stdout
             assert (path / 'calls').read_text().splitlines().count('schedule') == 1
-        elif name == 'not-required':
-            assert 'Automatic reboot skipped: not required.' in result.stdout
         print(f'PASS: reboot MOCK {name}; cleanup gating and timer behavior')
 
 # Exercise real main/APT/Pro logic with isolated paths and mocked host operations.
@@ -389,7 +388,7 @@ with tempfile.TemporaryDirectory() as directory:
     isolated = main.replace('/run/lock/vps-bootstrap-proms.lock', str(lock))
     isolated = isolated.replace('/run/vps-bootstrap-proms.XXXXXX', directory + '/state.XXXXXX')
     mocks = ''.join(f'{name}() {{ :; }}; ' for name in '''
-        validate_inputs check_os flock provision_proms_ssh_keys migrate_legacy_backups
+        install_vps_tools refresh_nginx_policy validate_inputs check_os flock provision_proms_ssh_keys migrate_legacy_backups
         check_root_authorized_keys configure_swap initial_full_upgrade apt_install_base_packages
         configure_bootstrap_ipv4_fallback set_timezone apt_update apt_cleanup
         check_systemd_manager configure_ssh configure_resolved configure_sysctl
@@ -437,10 +436,10 @@ unset NO_COLOR; TERM=xterm-256color; SECONDS=60
                         assert not lock.exists()  # Input precedes lock/installation.
                         os.write(fd, token_answer)
                         token_sent = True
-                    if not sent and b'[1-5]:' in output:
+                    if not sent and b'[0-5]:' in output:
                         # No preflight, lock or installation before selection.
                         assert calls.read_text() == '' and not lock.exists()
-                        os.write(fd, answer)
+                        os.write(fd, answer + (b'1\n' if answer.endswith(b'\n') else b''))
                         sent = True
             else:
                 raise AssertionError(f'bootstrap menu test timed out: {output!r}')
@@ -455,8 +454,8 @@ unset NO_COLOR; TERM=xterm-256color; SECONDS=60
     for answer, flags, retries in (
         (b'1\n', '1 0', 0), (b'2\n', '1 1', 0),
         (b'3\n', '0 0', 0), (b'4\n', '0 1', 0),
-        (b'5\n', None, 0), (b'\x04', None, 0),
-        (b'wrong\n0\n6\n\n4\n', '0 1', 4),
+        (b'0\n', None, 0), (b'\x04', None, 0),
+        (b'wrong\n7\n6\n\n4\n', '0 1', 4),
     ):
         calls.write_text('')
         lock.unlink(missing_ok=True)
@@ -465,7 +464,7 @@ unset NO_COLOR; TERM=xterm-256color; SECONDS=60
         assert lock.exists() == bool(flags)
         assert f'completed={int(bool(flags))}' in output
         assert output.count('UBUNTU VPS TOOLS') == 1
-        assert output.count('[1-5]:') == retries + 1
+        assert output.count('[0-5]:') == retries + 1
         assert output.count('Неверный выбор') == retries
         assert '\033[1;36m' in output and '\033[1;37m' in output and '\033[2m' in output
     for args in ('--reboot', '--nopro', '--nopro --reboot', '--noswap', '--no-upgrade',
@@ -475,22 +474,22 @@ unset NO_COLOR; TERM=xterm-256color; SECONDS=60
         output = terminal(code + f'main {args}')
         flags = f'{int("--nopro" not in args)} {int("--reboot" in args)}'
         assert calls.read_text() == ('' if args in ('--help', '-h') else f'start {flags}\nreport\n')
-        assert 'UBUNTU VPS TOOLS' not in output and '[1-5]:' not in output
+        assert 'UBUNTU VPS TOOLS' not in output and '[0-5]:' not in output
         if args in ('--help', '-h'):
             assert 'Usage:' in output and not lock.exists()
     for invoke in ('main', 'main </dev/null'):
         calls.write_text('')
         output = run(code + invoke).stdout
         assert calls.read_text() == 'start 1 0\nreport\n'
-        assert 'UBUNTU VPS TOOLS' not in output and '[1-5]:' not in output
+        assert 'UBUNTU VPS TOOLS' not in output and '[0-5]:' not in output
     calls.write_text('')
     output = terminal(code + 'main </dev/null')
-    assert calls.read_text() == 'start 1 0\nreport\n' and '[1-5]:' not in output
+    assert calls.read_text() == 'start 1 0\nreport\n' and '[0-5]:' not in output
     calls.write_text('')
     lock.unlink(missing_ok=True)
     terminal(code + f'main > {path / "redirected"}')
     assert calls.read_text() == 'start 1 0\nreport\n'
-    assert '[1-5]:' not in (path / 'redirected').read_text()
+    assert '[0-5]:' not in (path / 'redirected').read_text()
 print('PASS: bootstrap menu 1-5, flags, CLI/help bypass and timer start after dispatch MOCKS')
 
 with tempfile.TemporaryDirectory() as directory:
@@ -506,6 +505,8 @@ wait_package_manager() { [[ ${2:-} != cloud-init ]] || record startup-wait; }
 provision_proms_ssh_keys() { record keys; }
 migrate_legacy_backups() { record backups; }
 check_root_authorized_keys() { record key-check; }
+install_vps_tools() { :; }
+refresh_nginx_policy() { :; }
 configure_swap() { record swap; }
 configure_bootstrap_ipv4_fallback() { record network; }
 set_timezone() { record timezone; }
@@ -964,7 +965,7 @@ fi
 ensure_apt_units() { :; }
 backup_file() { :; }
 python3() {
-  if [[ ${2:-} == 04:38 ]]; then
+  if [[ ${2:-} == 03:13 ]]; then
     cat >/dev/null
     [[ $FAULT != config ]]
   else
@@ -995,12 +996,12 @@ systemctl() {
         Persistent) printf 'yes\n' ;;
         AccuracyUSec) printf '1s\n' ;;
         TimersCalendar)
-          local clock=02:30
+          local clock=02:40
           [[ $unit != apt-daily-upgrade.timer ]] || clock=02:50
           printf '{ OnCalendar=*-*-* %s:00 Europe/Moscow ; next_elapse=unused }\n' "$clock" ;;
         TimersMonotonic) : ;;
         NextElapseUSecRealtime)
-          local clock=02:30
+          local clock=02:40
           [[ $unit != apt-daily-upgrade.timer ]] || clock=02:50
           printf '2030-01-01 %s:00 +0300\n' "$clock" ;;
         *) return 99 ;;
@@ -1115,10 +1116,11 @@ printf 'CONFIGURATION_RETURNED\n'
             assert ('Rollback completed: apt-timers' in output) == recovered
         else:
             config = (path / 'etc/apt/apt.conf.d/90-proms-unattended-upgrades').read_text()
-            assert 'Automatic-Reboot-Time "04:38"' in config
+            assert 'Automatic-Reboot-Time "03:13"' in config
+            assert 'vps-tools --refresh-nginx-policy' in config
             for origin in ('-security', '-updates', '-apps-security', '-infra-security'):
                 assert origin in config
-            for unit, clock in (('apt-daily.timer', '02:30'), ('apt-daily-upgrade.timer', '02:50')):
+            for unit, clock in (('apt-daily.timer', '02:40'), ('apt-daily-upgrade.timer', '02:50')):
                 config = (path / f'etc/systemd/system/{unit}.d/90-proms-schedule.conf').read_text()
                 assert f'OnCalendar=*-*-* {clock}:00 Europe/Moscow' in config
                 assert 'RandomizedDelaySec=0' in config and 'Persistent=true' in config
@@ -1355,3 +1357,68 @@ with tempfile.TemporaryDirectory() as directory:
             assert ('Do not re-run' in result.stderr) == incomplete
             assert ('second SSH session' in result.stderr) == (not incomplete)
         print(f'PASS: failure context MOCK {name}')
+
+# Parse real APT sources in isolation, without fetching packages or changing host policy.
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory)
+    policy = re.search(r"^refresh_nginx_policy\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
+    policy = policy.replace('/etc/apt/apt.conf.d', directory)
+    conf = path / 'test.conf'
+    sources = path / 'sources.list'
+    conf.write_text(f'Dir::Etc::sourcelist "{sources}";\nDir::Etc::sourceparts "-";\n')
+    stable = 'deb https://nginx.org/packages/ubuntu noble nginx\n'
+    mainline = stable.replace('/ubuntu', '/mainline/ubuntu')
+    for value, allowed in [(stable, True), (stable + mainline, False), (mainline, False),
+                           (stable.replace('noble', 'resolute'), True), ('', False)]:
+        sources.write_text(value)
+        run(prefix + policy + '\nrefresh_nginx_policy', env={'APT_CONFIG': str(conf)})
+        rule = path / '91-proms-nginx'
+        assert rule.exists() == allowed
+        if allowed:
+            assert 'site=nginx.org,component=nginx' in rule.read_text()
+    print('PASS: isolated nginx stable, mixed, mainline and absent sources')
+
+# Exercise only simulated swap commands and files; never call host swapon/swapoff.
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory)
+    src = SOURCE.split('replace_swap() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+    src = src.replace("'/swapfile", repr(directory + '/swapfile')[:-1])
+    src = src.replace("'/etc/fstab'", repr(str(path / 'fstab')))
+    src = src[:src.index('def run(')] + r'''
+def run(*args):
+    op = args[0]
+    if op == 'findmnt': return 'ext4'
+    if op == 'swapon' and args[1] == '--show=USED': return '0'
+    if op == 'swapon' and args[1] == '--show=NAME': return '\n'.join(devices)
+    if op == 'swapon': devices.append(str(args[1]))
+    elif op == 'swapoff':
+        if fault and args[1] == old: raise RuntimeError('simulated swapoff failure')
+        devices.remove(str(args[1]))
+    elif op == 'cp': args[-1].write_bytes(args[-2].read_bytes())
+    elif op != 'mkswap': raise AssertionError(op)
+''' + src[src.index('def check('):]
+    src = src.replace('signal.pthread_sigmask(', '# signal.pthread_sigmask(')
+    src = src.replace('os.statvfs(\'/\')', 'os.statvfs(tab.parent)')
+    old = path / 'swapfile'
+    new = path / 'swapfile.vps-tools'
+    old.write_bytes(b'original')
+    old.chmod(0o600)
+    # Non-root CI owns the fixture; keep all other validation active.
+    src = src.replace('st.st_uid == st.st_gid == 0', 'st.st_uid == os.getuid()')
+    tab = path / 'fstab'
+    original = f'# preserved\n{old} none swap sw 0 0\n'
+    tab.write_text(original)
+    devices = [str(old)]
+    src = src.replace('sys.argv[1]', repr(str(old))).replace('sys.argv[2]', "'4096'")
+    for fault in (True, False):
+        try:
+            exec(src, dict(devices=devices, fault=fault))
+        except RuntimeError as exc:
+            assert fault and str(exc) == 'simulated swapoff failure'
+        if fault:
+            assert devices == [str(old)] and old.read_bytes() == b'original'
+            assert tab.read_text() == original and not new.exists()
+        else:
+            assert devices == [str(new)] and not old.exists()
+            assert tab.read_text() == original.replace(str(old), str(new))
+    print('PASS: isolated SWAP replacement and swapoff rollback simulation')

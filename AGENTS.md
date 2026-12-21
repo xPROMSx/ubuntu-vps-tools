@@ -27,7 +27,7 @@ Never install or update on a real router from development or CI.
 ## Bootstrap order and recovery
 
 1. Parse arguments or offer the one-shot Pro/reboot menu only with no arguments
-   and TTY stdin/stdout. Exit/EOF changes nothing. Noninteractive no-argument
+   and TTY stdin/stdout. Choose swap before setup. Exit/EOF before dispatch changes nothing. Menu 5 and standalone `--swap` only manage swap. Noninteractive no-argument
    runs start directly. Any argument bypasses the menu. `--help`/`-h` shows usage.
 2. Validate root, inputs and the exact version/codename. Wait read-only for
    cloud-init and APT/dpkg locks before the single Pro token prompt or system
@@ -44,7 +44,7 @@ Never install or update on a real router from development or CI.
    retain the secret-free `BOOTSTRAP STOPPED` stage and recovery guidance. Summary
    state is presentation only and warnings retain their severity.
 5. `--reboot` opts into one fixed-name 30-second transient timer after successful
-   main/report and complete EXIT cleanup, with reboot-required and no errors,
+   main/report and complete EXIT cleanup, even without reboot-required, with no errors,
    signals, failed checks, pending transaction/recovery or IPv6 guard. Preserve
    an active timer. Scheduling failure is non-zero. Use only the timer to request
    the reboot and test the flag only with mocks.
@@ -110,11 +110,11 @@ existing transactions and preserve recovery data for incomplete rollback.
   ones. Fatal dpkg-query or mark failures fail the check and skip removal. The
   default skip is informational. Always keep independent `apt-get clean` and
   preserve periodic autoclean.
-- Preserve unattended update/security/ESM origins, persistent 02:30/02:50
-  Europe/Moscow timers without randomized delay, and the 04:38 unattended reboot
+- Preserve unattended update/security/ESM origins, persistent 02:40/02:50
+  Europe/Moscow timers without randomized delay, and the 03:13 unattended reboot
   time, independent of the installer's `--reboot`. The default timezone is
   Europe/Moscow. Capture all five APT units,
-  including the unattended-upgrades shutdown helper. Unmask persistent/runtime
+  including the unattended-upgrades shutdown helper. Allow nginx.org Stable after index refresh only when the official stable source is configured without Mainline. Keep the root-only local vps-tools copy current. Unmask persistent/runtime
   masks before activation. Verify exact enabled/active rollback state, preserve
   running APT workers, and retain recovery files if restoration fails.
 - Keep the managed global systemd-resolved DoT drop-in, uncached verification
@@ -131,11 +131,11 @@ existing transactions and preserve recovery data for incomplete rollback.
   jail in normal mode with systemd/nftables multiport. Keep recidive disabled, stop
   only a surviving legacy recidive jail, and leave foreign jails untouched.
 - Swap is optional and nonfatal. Preserve active swap and leave existing inactive
-  files, symlinks and fstab entries for manual review. Only ext4/XFS with at least
-  4 GiB free qualifies for a 1 GiB root:root 0600 `/swapfile`. Allocate before
+  files, symlinks and fstab entries for manual review. Only ext4/XFS with the requested size plus
+  2 GiB free qualifies for a 1 to 3 GiB (half-GiB steps, default 1 GiB) root:root 0600 `/swapfile`. Allocate before
   publishing without overwrite, unlink its temporary hard link before activation,
   and track device/inode for cleanup. Back up fstab and append one entry atomically.
-  Warn and retain active swap if persistence fails. Avoid swapoff and swappiness
+  Warn and retain active swap if persistence fails. Only explicit management can swapoff a validated standard file, alternating /swapfile and /swapfile.vps-tools on resize. Confirm deletion. Avoid swappiness
   changes. `--noswap` leaves swap and fstab untouched.
 - Manage journald via `90-proms-limits.conf` with `SystemMaxUse=128M` and
   `SystemKeepFree=1G`. Preserve administrator limits and storage mode, restart only
