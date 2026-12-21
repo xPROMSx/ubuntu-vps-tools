@@ -46,7 +46,7 @@ def check(condition, label):
         'skipped; could not read /etc/fstab',
         'skipped; existing /swapfile fstab entry requires manual review',
         'skipped; could not determine filesystem', 'skipped; unsupported filesystem',
-        'skipped; could not determine free space', 'skipped; less than 4 GiB free',
+        'skipped; could not determine free space', 'skipped; need 1 GiB plus 2 GiB free',
         'skipped; creation/activation failed',
         '1 GiB active; persistence failed; review /etc/fstab manually',
         '1 GiB active; persistence not confirmed; review /etc/fstab manually',

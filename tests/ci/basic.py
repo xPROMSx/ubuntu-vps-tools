@@ -331,7 +331,7 @@ cases = (
     ('pending-transaction', 'TX_SERVICE=dns', 0, False),
     ('pending-files', 'TX_FILES=(config)', 0, False),
     ('incomplete-recovery', 'TX_RECOVERY_INCOMPLETE=1', 0, False),
-    ('not-required', 'rm "$REBOOT_TEST_DIR/required"', 0, True),
+    ('not-required', 'rm -f "$REBOOT_TEST_DIR/required"', 0, True),
     ('schedule-failure', 'FAIL_SCHEDULE=1', 1, True),
 )
 with tempfile.TemporaryDirectory() as directory:
@@ -1357,3 +1357,68 @@ with tempfile.TemporaryDirectory() as directory:
             assert ('Do not re-run' in result.stderr) == incomplete
             assert ('second SSH session' in result.stderr) == (not incomplete)
         print(f'PASS: failure context MOCK {name}')
+
+# Parse real APT sources in isolation, without fetching packages or changing host policy.
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory)
+    policy = re.search(r"^refresh_nginx_policy\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
+    policy = policy.replace('/etc/apt/apt.conf.d', directory)
+    conf = path / 'test.conf'
+    sources = path / 'sources.list'
+    conf.write_text(f'Dir::Etc::sourcelist "{sources}";\nDir::Etc::sourceparts "-";\n')
+    stable = 'deb https://nginx.org/packages/ubuntu noble nginx\n'
+    mainline = stable.replace('/ubuntu', '/mainline/ubuntu')
+    for value, allowed in [(stable, True), (stable + mainline, False), (mainline, False),
+                           (stable.replace('noble', 'resolute'), True), ('', False)]:
+        sources.write_text(value)
+        run(prefix + policy + '\nrefresh_nginx_policy', env={'APT_CONFIG': str(conf)})
+        rule = path / '91-proms-nginx'
+        assert rule.exists() == allowed
+        if allowed:
+            assert 'site=nginx.org,component=nginx' in rule.read_text()
+    print('PASS: isolated nginx stable, mixed, mainline and absent sources')
+
+# Exercise only simulated swap commands and files; never call host swapon/swapoff.
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory)
+    src = SOURCE.split('replace_swap() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+    src = src.replace("'/swapfile", repr(directory + '/swapfile')[:-1])
+    src = src.replace("'/etc/fstab'", repr(str(path / 'fstab')))
+    src = src[:src.index('def run(')] + r'''
+def run(*args):
+    op = args[0]
+    if op == 'findmnt': return 'ext4'
+    if op == 'swapon' and args[1] == '--show=USED': return '0'
+    if op == 'swapon' and args[1] == '--show=NAME': return '\n'.join(devices)
+    if op == 'swapon': devices.append(str(args[1]))
+    elif op == 'swapoff':
+        if fault and args[1] == old: raise RuntimeError('simulated swapoff failure')
+        devices.remove(str(args[1]))
+    elif op == 'cp': args[-1].write_bytes(args[-2].read_bytes())
+    elif op != 'mkswap': raise AssertionError(op)
+''' + src[src.index('def check('):]
+    src = src.replace('signal.pthread_sigmask(', '# signal.pthread_sigmask(')
+    src = src.replace('os.statvfs(\'/\')', 'os.statvfs(tab.parent)')
+    old = path / 'swapfile'
+    new = path / 'swapfile.vps-tools'
+    old.write_bytes(b'original')
+    old.chmod(0o600)
+    # Non-root CI owns the fixture; keep all other validation active.
+    src = src.replace('st.st_uid == st.st_gid == 0', 'st.st_uid == os.getuid()')
+    tab = path / 'fstab'
+    original = f'# preserved\n{old} none swap sw 0 0\n'
+    tab.write_text(original)
+    devices = [str(old)]
+    src = src.replace('sys.argv[1]', repr(str(old))).replace('sys.argv[2]', "'4096'")
+    for fault in (True, False):
+        try:
+            exec(src, dict(devices=devices, fault=fault))
+        except RuntimeError as exc:
+            assert fault and str(exc) == 'simulated swapoff failure'
+        if fault:
+            assert devices == [str(old)] and old.read_bytes() == b'original'
+            assert tab.read_text() == original and not new.exists()
+        else:
+            assert devices == [str(new)] and not old.exists()
+            assert tab.read_text() == original.replace(str(old), str(new))
+    print('PASS: isolated SWAP replacement and swapoff rollback simulation')
