@@ -1765,7 +1765,7 @@ EOF
           $(sysctl -n net.ipv4.tcp_fastopen) != 3 ]] ||
        { grep -q 'tcp_congestion_control=bbr' /etc/sysctl.d/99-proms-network.conf &&
          [[ $(sysctl -n net.ipv4.tcp_congestion_control) != bbr ||
-            $(sysctl -n net.core.default_qdisc) != fq ]]; };
+            $(sysctl -n net.core.default_qdisc) != fq ]]; }; then
       fail_check "Network sysctl verification failed"
       summary_set network fail "Network sysctl verification failed"
     else
