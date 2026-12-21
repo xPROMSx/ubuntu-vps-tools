@@ -12,6 +12,12 @@ Run the bootstrap on the Ubuntu server:
 curl -fsSL https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/vps-bootstrap-ubuntu24.sh -o /tmp/vps-bootstrap-ubuntu24.sh && bash /tmp/vps-bootstrap-ubuntu24.sh
 ```
 
+After installation run `sudo vps-tools` for the menu or `sudo vps-tools --swap` for swap only.
+Resize alternates between /swapfile and /swapfile.vps-tools. Keep 2 GiB free beyond the new file.
+Explicit `--reboot` schedules a restart 30 seconds after success even without a package request.
+Daily checks run at 02:40 and 02:50 Moscow time. Required unattended reboot is scheduled for 03:13 local time.
+Refreshing APT enables unattended nginx.org Stable updates when only that branch is configured. No repository is installed.
+
 Update SSH keys on the server:
 
 ```bash

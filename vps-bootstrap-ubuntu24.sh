@@ -8,7 +8,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # Ubuntu Server 24.04 LTS (noble) and 26.04 LTS (resolute) VPS bootstrap.
 # Keep this filename for compatibility with existing download URLs.
-# Target: safe SSH hardening, DNS-over-TLS, Ubuntu Pro/Livepatch, unattended upgrades with 04:38 reboot,
+# Target: safe SSH hardening, DNS-over-TLS, Ubuntu Pro/Livepatch, unattended upgrades with 03:13 reboot,
 # fail2ban, UFW, fixed APT timers and basic network tuning for proxy workloads.
 # Requirements: run as root; HTTPS access to SSH ID @proms for key provisioning.
 # Exclusive ownership: root authorized_keys is replaced with only the Proms key set.
@@ -19,7 +19,7 @@ IGNORE_IPS="${IGNORE_IPS:-127.0.0.1/8 ::1}"
 UBUNTU_PRO_TOKEN="${UBUNTU_PRO_TOKEN:-}"
 # Keep an inherited token shell-local before any child processes run.
 export -n UBUNTU_PRO_TOKEN
-AUTO_REBOOT_TIME="${AUTO_REBOOT_TIME:-04:38}"
+AUTO_REBOOT_TIME="${AUTO_REBOOT_TIME:-03:13}"
 # Seconds for startup waiting and, separately, lock waits and retries per apt-get.
 APT_WAIT_TIMEOUT="${APT_WAIT_TIMEOUT:-1800}"
 APT_WAIT_POLL=5
@@ -30,6 +30,9 @@ RUN_UPGRADE=1
 RUN_AUTOREMOVE=0
 CONFIGURE_DNS=1
 CONFIGURE_SWAP=1
+SWAP_BYTES=1073741824
+SWAP_LABEL=1
+STAGE_NUMBER=0
 CONFIGURE_PRO=1
 ESM_REPOS_ENABLED=0
 RUN_REBOOT=0
@@ -110,12 +113,13 @@ Options:
   --skip-dns             Preserve current DNS configuration.
   --noswap               Skip automatic 1 GiB swap creation; preserve existing swap.
   --nopro                Skip Ubuntu Pro setup without changing any subscription.
-  --reboot               Schedule reboot in 30 seconds after successful cleanup, if required.
+  --reboot               Schedule reboot in 30 seconds after successful cleanup.
+  --swap                 Interactive swap management only.
   -h, --help             Show help.
 
 Environment overrides:
   TIMEZONE='Europe/Moscow'
-  AUTO_REBOOT_TIME='04:38'
+  AUTO_REBOOT_TIME='03:13'
   SSH_PORT='22'
   IGNORE_IPS='127.0.0.1/8 ::1 x.x.x.x'
   UBUNTU_PRO_TOKEN='your-token'
@@ -169,35 +173,236 @@ done
 
 }
 
+swap_choices() {
+  awk '/^MemTotal:/ {printf "\n  ОЗУ             %.1f ГиБ\n", $2/1048576}
+       /^MemAvailable:/ {printf "  Доступно ОЗУ    %.1f ГиБ\n", $2/1048576}' /proc/meminfo
+  df -B1 --output=avail / | awk 'NR==2 {printf "  Свободно        %.1f ГиБ\n\n", $1/1073741824}'
+  printf '  1. 1 ГБ     2. 1,5 ГБ     3. 2 ГБ     4. 2,5 ГБ     5. 3 ГБ\n'
+}
+
+swap_size() {
+  local sizes=('' 1 1.5 2 2.5 3)
+  SWAP_BYTES=$(( ($1 + 1) * 536870912 ))
+  SWAP_LABEL="${sizes[$1]}"
+}
+
 select_bootstrap_mode() {
   local choice cyan='' light='' dim='' reset=''
-  if [[ -t 1 && -z "${NO_COLOR+x}" && "${TERM:-}" != dumb ]]; then
+  if [[ -z "${NO_COLOR+x}" && "${TERM:-}" != dumb ]]; then
     cyan=$'\033[1;36m'; light=$'\033[1;37m'; dim=$'\033[2m'; reset=$'\033[0m'
   fi
-  printf '\n%s\n' '============================================================'
-  printf '%s                      UBUNTU VPS TOOLS%s\n' "$cyan" "$reset"
-  printf '%s\n\n' '============================================================'
-  printf '%s  ВЫБЕРИТЕ ДЕЙСТВИЕ%s\n' "$cyan" "$reset"
-  printf '%s\n\n' '------------------------------------------------------------'
-  printf '%s  1. Запуск\n  2. Запуск и Reboot\n  3. Запуск без Pro attach\n  4. Запуск без Pro attach и Reboot%s\n\n' "$light" "$reset"
-  printf '%s  5. Выход%s\n\n' "$dim" "$reset"
-  printf '%s\n' '------------------------------------------------------------'
   while :; do
-    printf '  Выбор [1-5]: '
-    if ! IFS= read -r choice; then
-      printf '\n'
-      return 1
-    fi
-    case "$choice" in
-      1) CONFIGURE_PRO=1; RUN_REBOOT=0; return 0 ;;
-      2) CONFIGURE_PRO=1; RUN_REBOOT=1; return 0 ;;
-      3) CONFIGURE_PRO=0; RUN_REBOOT=0; return 0 ;;
-      4) CONFIGURE_PRO=0; RUN_REBOOT=1; return 0 ;;
-      5) return 1 ;;
-      *) printf '  Неверный выбор. Введите число от 1 до 5.\n' ;;
-    esac
+    printf '\n%s============================================================\n                      UBUNTU VPS TOOLS\n============================================================%s\n' "$cyan" "$reset"
+    printf '\n%s  1. Стандартная установка\n  2. Стандартная установка с перезагрузкой\n\n  3. Без подключения Ubuntu Pro\n  4. Без подключения Ubuntu Pro с перезагрузкой\n\n  5. Управление SWAP%s\n' "$light" "$reset"
+    printf '\n%s  0. Выход%s\n\n' "$dim" "$reset"
+    while :; do
+      printf '  Выбор [0-5]: '
+      IFS= read -r choice || return 1
+      case "$choice" in
+        0) return 1 ;;
+        5) swap_console || exit 1; break ;;
+        [1-4])
+          CONFIGURE_PRO=$((choice < 3))
+          RUN_REBOOT=$((choice % 2 == 0))
+          printf '\n%s  НАСТРОЙКА SWAP%s\n' "$cyan" "$reset"
+          swap_choices
+          printf '\n  6. Не создавать SWAP\n  0. Назад\n'
+          while :; do
+            printf '\n  Размер [0-6]: '
+            IFS= read -r choice || return 1
+            case "$choice" in
+              0) break 2 ;;
+              6) CONFIGURE_SWAP=0; return 0 ;;
+              [1-5]) swap_size "$choice"; return 0 ;;
+              *) printf '  Неверный выбор.\n' ;;
+            esac
+          done ;;
+        *) printf '  Неверный выбор.\n' ;;
+      esac
+    done
   done
 }
+
+install_vps_tools() {
+  local target=/usr/local/sbin/vps-tools tmp
+  [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || die "Invalid vps-tools path"
+  if cmp -s -- "$target" "${BASH_SOURCE[0]}" && [[ $(stat -c '%u:%g:%a' "$target") == 0:0:700 ]]; then
+    return 0
+  fi
+  backup_file "$target"
+  tmp=$(mktemp /usr/local/sbin/.vps-tools.XXXXXX)
+  if ! install -m 700 -o root -g root "${BASH_SOURCE[0]}" "$tmp" ||
+     ! bash -n "$tmp" || ! mv -Tf -- "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    die "Cannot install vps-tools"
+  fi
+}
+
+swap_console() (
+  trap - EXIT
+  require_root
+  check_os
+  exec 9>/run/lock/vps-bootstrap-proms.lock || return 1
+  flock -n 9 || die "Другая операция уже выполняется"
+  local choice confirm active target
+  while :; do
+    printf '\n============================================================\n                     УПРАВЛЕНИЕ SWAP\n============================================================\n'
+    swapon --show=NAME,SIZE,USED || return 1
+    active=$(swapon --show=NAME --noheadings) || return 1
+    target=''
+    case "$active" in
+      /swapfile|/swapfile.vps-tools) target=$active ;;
+      '') ;;
+      *) printf '  Обнаружен другой SWAP. Изменения пропущены.\n'; return 0 ;;
+    esac
+    if [[ -n "$target" ]]; then
+      if grep -Fxq "$target none swap sw 0 0" /etc/fstab; then
+        printf '  Автоподключение включено\n'
+      else
+        printf '  Нет стандартной записи в fstab. Изменения пропущены.\n'
+        return 0
+      fi
+    fi
+    swap_choices
+    [[ -z "$target" ]] || printf '\n  6. Удалить SWAP\n'
+    printf '  0. Назад\n\n  Выбор: '
+    IFS= read -r choice || return 0
+    case "$choice" in
+      0) return 0 ;;
+      [1-5]) swap_size "$choice" ;;
+      6)
+        [[ -n "$target" ]] || continue
+        printf '  Удалить %s? Введите ДА: ' "$target"
+        IFS= read -r confirm || return 0
+        [[ "$confirm" == ДА ]] || continue
+        SWAP_BYTES=0 ;;
+      *) printf '  Неверный выбор.\n'; continue ;;
+    esac
+    if [[ -z "$target" ]]; then
+      SUMMARY_STATE[swap]=''
+      configure_swap
+      printf '  %s\n' "${SUMMARY_DETAIL[swap]}"
+    else
+      (backup_file /etc/fstab) || return 1
+      if ! replace_swap "$target" "$SWAP_BYTES"; then
+        printf '  Операция не завершена. Проверь swapon --show и /etc/fstab.\n' >&2
+        return 1
+      fi
+    fi
+  done
+)
+
+# Alternate names so an active swap inode never has to be renamed or unlinked.
+replace_swap() {
+  python3 - "$1" "$2" <<'PY'
+import os, pathlib, signal, stat, subprocess, sys, tempfile
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+def check(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+def active():
+    return run('swapon', '--show=NAME', '--noheadings').splitlines()
+
+old = pathlib.Path(sys.argv[1])
+size = int(sys.argv[2])
+paths = [pathlib.Path('/swapfile'), pathlib.Path('/swapfile.vps-tools')]
+new, = [p for p in paths if p != old]
+tab = pathlib.Path('/etc/fstab')
+st = old.lstat()
+check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == st.st_gid == 0
+      and stat.S_IMODE(st.st_mode) == 0o600 and active() == [str(old)], 'Unexpected swap state')
+check(stat.S_ISREG(tab.lstat().st_mode) and not os.path.lexists(new), 'Unexpected files')
+data = tab.read_bytes()
+line = f'{old} none swap sw 0 0'.encode()
+check([s for s in data.splitlines() if s.split()[:1] in ([bytes(old)], [bytes(new)])] == [line],
+      'Unexpected fstab entries')
+if st.st_size == size:
+    print('Этот размер уже установлен.')
+    sys.exit(0)
+if size:
+    check(run('findmnt','-n','-o','FSTYPE','-T','/') in ('ext4','xfs'), 'Unsupported filesystem')
+    fs = os.statvfs('/')
+    check(fs.f_bavail * fs.f_frsize >= size + 2**31, 'Недостаточно места на диске')
+used = int(run('swapon','--show=USED','--bytes','--noheadings'))
+available = int(next(s.split()[1] for s in pathlib.Path('/proc/meminfo').read_text().splitlines()
+                     if s.startswith('MemAvailable:'))) * 1024
+check(not used or available + size >= used + 128*1024**2, 'Недостаточно памяти')
+entry = f'{new} none swap sw 0 0'.encode() if size else b''
+updated = b''.join(entry + b'\n' if s.rstrip(b'\r\n') == line else s
+                   for s in data.splitlines(keepends=True))
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+fd, name = tempfile.mkstemp(dir=tab.parent, prefix='.fstab-swap.')
+os.close(fd)
+stage = pathlib.Path(name)
+owned = None
+committed = False
+try:
+    run('cp','-p','--',tab,stage)
+    stage.write_bytes(updated)
+    if size:
+        with os.fdopen(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as f:
+            owned = os.fstat(f.fileno())
+            os.fchmod(f.fileno(), 0o600)
+            os.posix_fallocate(f.fileno(), 0, size)
+        run('mkswap',new)
+        run('swapon',new)
+        check(str(new) in active(), 'Cannot verify new swap')
+    check(tab.read_bytes() == data and os.path.samestat(st, old.lstat()), 'State changed')
+    run('swapoff',old)
+    check(active() == ([str(new)] if size else []), 'Cannot verify swapoff')
+    os.replace(stage,tab)
+    committed = True
+    check(tab.read_bytes() == updated and os.path.samestat(st, old.lstat()), 'Verify fstab and swap')
+    old.unlink()
+    print('SWAP обновлён.' if size else 'SWAP удалён.')
+finally:
+    stage.unlink(missing_ok=True)
+    if not committed:
+        if str(old) not in active():
+            run('swapon',old)
+        if owned and os.path.samestat(owned, new.lstat()):
+            if str(new) in active():
+                run('swapoff',new)
+            if str(new) not in active():
+                new.unlink()
+PY
+}
+
+refresh_nginx_policy() {
+  local file=/etc/apt/apt.conf.d/91-proms-nginx tmp indexes uri stable=0
+  [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
+  if ! indexes=$(python3 - <<'PY'
+import apt_pkg
+apt_pkg.init()
+sources = apt_pkg.SourceList()
+sources.read_main_list()
+for source in sources.list:
+    print(source.uri)
+PY
+  ); then
+    rm -f -- "$file"
+    return 1
+  fi
+  while IFS= read -r uri; do
+    case "$uri" in
+      http://nginx.org/packages/ubuntu/|https://nginx.org/packages/ubuntu/) stable=1 ;;
+      http://nginx.org/*|https://nginx.org/*) stable=0; break ;;
+    esac
+  done <<< "$indexes"
+  if (( stable )); then
+    tmp=$(mktemp /etc/apt/apt.conf.d/.nginx.XXXXXX)
+    printf '%s\n' 'Unattended-Upgrade::Origins-Pattern { "site=nginx.org,component=nginx"; };' > "$tmp"
+    chmod 644 "$tmp"
+    mv -Tf -- "$tmp" "$file"
+  else
+    rm -f -- "$file"
+  fi
+}
+
 
 require_root() {
   [[ "${EUID}" -eq 0 ]] || die "Run as root: sudo bash $0"
@@ -239,11 +444,11 @@ configure_swap() {
   elif [[ -n "$active" ]]; then
     summary_set swap info "existing swap preserved"
     return 0
-  elif [[ -e /swapfile || -L /swapfile ]]; then
+  elif [[ -e /swapfile.vps-tools || -L /swapfile.vps-tools || -e /swapfile || -L /swapfile ]]; then
     reason='skipped; existing inactive /swapfile requires manual review'
   elif [[ ! -f /etc/fstab || -L /etc/fstab ]]; then
     reason='skipped; /etc/fstab is not a regular non-symlink file'
-  elif ! configured=$(awk '$1 == "/swapfile" {print "configured"}' /etc/fstab); then
+  elif ! configured=$(awk '$1 == "/swapfile" || $1 == "/swapfile.vps-tools" {print "configured"}' /etc/fstab); then
     reason='skipped; could not read /etc/fstab'
   elif [[ -n "$configured" ]]; then
     reason='skipped; existing /swapfile fstab entry requires manual review'
@@ -254,8 +459,8 @@ configure_swap() {
   elif ! available=$(df -B1 --output=avail / | awk 'NR == 2 {print $1}') ||
        [[ ! "$available" =~ ^[0-9]+$ ]]; then
     reason='skipped; could not determine free space'
-  elif (( available < 4294967296 )); then
-    reason='skipped; less than 4 GiB free'
+  elif (( available < SWAP_BYTES + 2147483648 )); then
+    reason="skipped; need ${SWAP_LABEL} GiB plus 2 GiB free"
   fi
   if [[ -n "$reason" ]]; then
     warn "Swap: $reason"
@@ -266,8 +471,8 @@ configure_swap() {
   # Prepare allocated blocks on the destination filesystem; never overwrite a path.
   if temporary=$(mktemp /.swapfile-bootstrap.XXXXXX) &&
      chmod 600 "$temporary" && chown root:root "$temporary" &&
-     fallocate -l 1073741824 "$temporary" &&
-     [[ $(stat -c '%s:%u:%g:%a' "$temporary") == 1073741824:0:0:600 ]] &&
+     fallocate -l "$SWAP_BYTES" "$temporary" &&
+     [[ $(stat -c '%s:%u:%g:%a' "$temporary") == "$SWAP_BYTES:0:0:600" ]] &&
      owned_inode=$(stat -c '%d:%i' "$temporary") &&
      mkswap "$temporary" >/dev/null && ln -T -- "$temporary" /swapfile &&
      rm -- "$temporary" && temporary='' &&
@@ -282,12 +487,12 @@ configure_swap() {
          ! cp -p -- /etc/fstab "$fstab_temporary" ||
          ! printf '\n/swapfile none swap sw 0 0\n' >> "$fstab_temporary" ||
          ! mv -Tf -- "$fstab_temporary" /etc/fstab; then
-      reason='1 GiB active; persistence failed; review /etc/fstab manually'
+      reason="${SWAP_LABEL} GiB active; persistence failed; review /etc/fstab manually"
     elif ! configured=$(awk '$1 == "/swapfile" && $3 == "swap" {n++} END {print n+0}' /etc/fstab) ||
          [[ "$configured" != 1 ]]; then
-      reason='1 GiB active; persistence not confirmed; review /etc/fstab manually'
+      reason="${SWAP_LABEL} GiB active; persistence not confirmed; review /etc/fstab manually"
     else
-      summary_set swap ok "1 GiB active; persistent"
+      summary_set swap ok "${SWAP_LABEL} GiB active; persistent"
       return 0
     fi
   else
@@ -400,6 +605,11 @@ rollback_transaction() {
 
 begin_stage() {
   CURRENT_STAGE="$1"
+  if [[ -t 1 ]]; then
+    local labels=('' 'SSH-ключи' 'Проверка ключей и резервных копий' 'SWAP' 'Обновление Ubuntu' 'Базовые пакеты' 'Сеть и часовой пояс' 'Ubuntu Pro' 'Обновления ESM и очистка APT' 'Защита SSH' 'DNS-over-TLS' 'Настройка сети' 'Автообновления' 'UFW' 'Fail2ban' 'Системный журнал' 'Итоговая проверка')
+    STAGE_NUMBER=$(( ${STAGE_NUMBER:-0} + 1 ))
+    printf '\n  [%02d/16] %s\n  ----------------------------------------------------------\n' "$STAGE_NUMBER" "${labels[$STAGE_NUMBER]:-$1}"
+  fi
 }
 
 # Presentation only: names the stage, never secrets, and never changes rc.
@@ -448,9 +658,7 @@ finish() {
         ! TX_RECOVERY_INCOMPLETE && ${#FAILED_CHECKS[@]} == 0 && ${#TX_FILES[@]} == 0 )) &&
      [[ -z "$pending_transaction" && -z "$TX_SERVICE" &&
         ! -f "$STATE_DIR/ipv6-route-owned" ]]; then
-    if [[ ! -f /run/reboot-required ]]; then
-      echo "Automatic reboot skipped: not required."
-    elif systemctl is-active --quiet vps-bootstrap-reboot.timer; then
+    if systemctl is-active --quiet vps-bootstrap-reboot.timer; then
       echo "Automatic reboot already scheduled; existing timer preserved."
     elif systemd-run --unit=vps-bootstrap-reboot --on-active=30s \
          --timer-property=AccuracySec=1s /usr/bin/systemctl reboot; then
@@ -1512,7 +1720,7 @@ EOF
      timeout 30 getent ahosts ubuntu.com >/dev/null; then
     commit_transaction
     pass_check "Uncached resolver and system DNS tests succeeded"
-    summary_set dns ok "DNS-over-TLS resolution validated"
+    summary_set dns ok "DoT configured; DNS resolution verified"
     warn "Global DoT does not override more-specific link/VPN DNS routes; inspect resolvectl status. A link with ~. can also handle public queries"
   else
     rollback_transaction
@@ -1552,13 +1760,17 @@ EOF
   fi
 
   if sysctl -p /etc/sysctl.d/99-proms-network.conf; then
-    if grep -q 'tcp_congestion_control=bbr' /etc/sysctl.d/99-proms-network.conf &&
-       [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" != bbr ]]; then
-      fail_check "BBR was configured but is not active"
-      summary_set network fail "BBR was configured but is not active"
+    if [[ $(sysctl -n net.core.rmem_max) != 16777216 ||
+          $(sysctl -n net.core.wmem_max) != 16777216 ||
+          $(sysctl -n net.ipv4.tcp_fastopen) != 3 ]] ||
+       { grep -q 'tcp_congestion_control=bbr' /etc/sysctl.d/99-proms-network.conf &&
+         [[ $(sysctl -n net.ipv4.tcp_congestion_control) != bbr ||
+            $(sysctl -n net.core.default_qdisc) != fq ]]; };
+      fail_check "Network sysctl verification failed"
+      summary_set network fail "Network sysctl verification failed"
     else
       pass_check "sysctl network tuning applied"
-      summary_set network ok "BBR + fq configured; tuning applied"
+      summary_set network ok "BBR + fq | TFO 3 | 16/16 MiB"
     fi
   else
     fail_check "sysctl network tuning failed"
@@ -1679,7 +1891,7 @@ PY
 configure_apt_timers() {
   local unit time
   for unit in apt-daily.timer apt-daily-upgrade.timer; do
-    time=02:30
+    time=02:40
     [[ "$unit" != apt-daily-upgrade.timer ]] || time=02:50
     cat > "/etc/systemd/system/$unit.d/90-proms-schedule.conf" <<EOF || return 1
 # Managed by vps-bootstrap-ubuntu24.sh
@@ -1702,7 +1914,7 @@ EOF
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer || return 1
   # enable --now does not reschedule an already active timer.
   systemctl restart apt-daily.timer apt-daily-upgrade.timer || return 1
-  verify_apt_timer apt-daily.timer 02:30 || return 1
+  verify_apt_timer apt-daily.timer 02:40 || return 1
   verify_apt_timer apt-daily-upgrade.timer 02:50 || return 1
 }
 
@@ -1744,6 +1956,10 @@ Unattended-Upgrade::Allowed-Origins {
   "${distro_id}ESMApps:${distro_codename}-apps-security";
   "${distro_id}ESM:${distro_codename}-infra-security";
 };
+// Both nginx.org branches may share Release fields. Inspect actual source URLs.
+APT::Update::Post-Invoke-Success {
+  "test ! -x /usr/local/sbin/vps-tools || /usr/local/sbin/vps-tools --refresh-nginx-policy || true";
+};
 EOF
   if ! python3 - "$AUTO_REBOOT_TIME" "$VERSION_CODENAME" <<'PY'
 import apt_pkg, sys
@@ -1765,6 +1981,8 @@ required = {"Ubuntu:" + sys.argv[2] + "-security", "Ubuntu:" + sys.argv[2] + "-u
             "UbuntuESM:" + sys.argv[2] + "-infra-security"}
 origins = {expand(v) for v in c.value_list("Unattended-Upgrade::Allowed-Origins")}
 print("Effective Allowed-Origins for " + sys.argv[2] + ": " + ", ".join(sorted(origins)))
+if not any('vps-tools --refresh-nginx-policy' in v for v in c.value_list('APT::Update::Post-Invoke-Success')):
+    bad.append('nginx policy hook')
 if not required.issubset(origins):
     bad.append("Unattended-Upgrade::Allowed-Origins")
 if bad:
@@ -1790,8 +2008,8 @@ PY
      systemctl is-active --quiet apt-daily-upgrade.timer; then
     commit_transaction
     pass_check "unattended-upgrades enabled; automatic reboot set to ${AUTO_REBOOT_TIME} ${TIMEZONE}"
-    summary_set updates ok "enabled; reboot time ${AUTO_REBOOT_TIME} ${TIMEZONE}"
-    pass_check "APT timers: 02:30 and 02:50 Europe/Moscow, no random delay, persistent"
+    summary_set updates ok "02:40 / 02:50 MSK | reboot ${AUTO_REBOOT_TIME} ${TIMEZONE}"
+    pass_check "APT timers: 02:40 and 02:50 Europe/Moscow, no random delay, persistent"
   else
     if rollback_transaction; then
       fail_check "Automatic updates activation/verification failed; previous files and unit states restored"
@@ -2113,14 +2331,8 @@ configure_fail2ban() {
 
   if [[ "$SSH_PORT" == auto ]]; then
     ensure_sshd_runtime_dir
-    SSH_PORT="$(sshd -T | awk '$1 == "port" {print $2}' | paste -sd, -)"
-    # Both supported Ubuntu LTS releases may use ssh.socket.
-    if systemctl is-active --quiet ssh.socket; then
-      local socket_ports
-      socket_ports="$(systemctl show ssh.socket -p Listen --value | grep -oE '[0-9]+ \(Stream\)' | awk '{print $1}' | paste -sd, - || true)"
-      [[ -z "$socket_ports" ]] || SSH_PORT="$SSH_PORT,$socket_ports"
-    fi
-    [[ -n "$SSH_PORT" ]] || die "Cannot detect SSH listening ports; use --ssh-port"
+    detect_ssh_ports || die "Cannot verify SSH listeners for Fail2ban"
+    SSH_PORT=$(IFS=,; echo "${DETECTED_SSH_PORTS[*]}")
   fi
   validate_inputs
   install -d -m 755 /etc/fail2ban/jail.d
@@ -2283,6 +2495,19 @@ final_summary() {
     fi
     printf '\n============================================================\n VPS BOOTSTRAP SUMMARY\n============================================================\n\n'
     while read -r key label; do
+      if [[ -t 1 ]]; then
+        case "$key" in
+          os) printf '\n  СИСТЕМА\n'; label='Ubuntu' ;;
+          upgrade) label='Обновление' ;;
+          apt_cache) label='Кеш APT' ;;
+          keys) printf '\n  БЕЗОПАСНОСТЬ И СЕТЬ\n'; label='Ключи SSH' ;;
+          policy) label='Вход SSH' ;;
+          authority) label='Источники доступа' ;;
+          network) label='Сеть' ;;
+          updates) printf '\n  ОБСЛУЖИВАНИЕ\n'; label='Автообновления' ;;
+          reboot) label='Запрос системы' ;;
+        esac
+      fi
       state="${SUMMARY_STATE[$key]:-info}"
       detail="${SUMMARY_DETAIL[$key]:-not recorded}"
       if [[ "$key" == authority ]]; then
@@ -2314,6 +2539,7 @@ authority SSH authority
 dns DNS
 network Network tuning
 updates Automatic updates
+nginx Nginx
 ufw UFW
 fail2ban Fail2ban
 pro Ubuntu Pro
@@ -2446,6 +2672,10 @@ final_report() {
   ssh_authority_security_report
   echo "Important: do not close this SSH session until you verify a new SSH login with your key."
 
+  if [[ -t 1 ]]; then
+    printf '\n  ИТОГИ УСТАНОВКИ\n  Управление SWAP     sudo vps-tools --swap\n'
+    if (( RUN_REBOOT )); then printf '  Перезагрузка через 30 секунд только при успешном завершении.\n'; fi
+  fi
   final_summary
 
   if [[ ${#FAILED_CHECKS[@]} -gt 0 ]]; then
@@ -2454,6 +2684,16 @@ final_report() {
 }
 
 main() {
+  if [[ ${1:-} == --refresh-nginx-policy ]]; then
+    require_root
+    refresh_nginx_policy
+    return 0
+  fi
+  if [[ ${1:-} == --swap ]]; then
+    [[ $# == 1 && -t 0 && -t 1 ]] || die "--swap requires an interactive terminal and no other options"
+    swap_console
+    return 0
+  fi
   parse_args "$@"
   if (( $# == 0 )) && [[ -t 0 && -t 1 ]]; then
     select_bootstrap_mode || return 0
@@ -2471,6 +2711,7 @@ main() {
   chmod 700 "$STATE_DIR"
   begin_stage "SSH key provisioning"
   provision_proms_ssh_keys
+  install_vps_tools
   begin_stage "Legacy backup migration and SSH key check"
   migrate_legacy_backups
   check_root_authorized_keys
@@ -2509,6 +2750,12 @@ main() {
   configure_fail2ban
   begin_stage "Journald"
   configure_journald
+  refresh_nginx_policy
+  if [[ -f /etc/apt/apt.conf.d/91-proms-nginx ]]; then
+    summary_set nginx ok "Stable"
+  else
+    summary_set nginx info "Ожидание репозитория Stable или конфликт веток"
+  fi
   begin_stage "Final report"
   # An expected FAILED CHECK is not an unexpected command failure.
   if final_report; then

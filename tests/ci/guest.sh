@@ -166,7 +166,7 @@ verify() {
     systemctl is-enabled --quiet "$unit"
   done
   apt-config dump | grep -F 'Unattended-Upgrade::Automatic-Reboot "true"' >/dev/null
-  apt-config dump | grep -F 'Unattended-Upgrade::Automatic-Reboot-Time "04:38"' >/dev/null
+  apt-config dump | grep -F 'Unattended-Upgrade::Automatic-Reboot-Time "03:13"' >/dev/null
   [[ $(timedatectl show -p Timezone --value) == Europe/Moscow ]]
   pro status --format json | python3 -c 'import json,sys; assert json.load(sys.stdin)["attached"] is False'
   [[ -z $(dpkg --audit) ]]
@@ -317,6 +317,24 @@ case "$stage" in
     snapshot > /root/ci-after-reboot
     cmp /root/ci-before /root/ci-after-reboot
     echo 'PASS: reboot persistence + repeated bootstrap'
+    cmp /usr/local/sbin/vps-tools /opt/ci/bootstrap.sh
+    [[ $(stat -c '%u:%g:%a' /usr/local/sbin/vps-tools) == 0:0:700 ]]
+    (
+      # shellcheck disable=SC1091
+      source /usr/local/sbin/vps-tools
+      trap - EXIT
+      replace_swap /swapfile 1610612736
+      [[ $(stat -c %s /swapfile.vps-tools) == 1610612736 && ! -e /swapfile ]]
+      grep -Fxq '/swapfile.vps-tools none swap sw 0 0' /etc/fstab
+      replace_swap /swapfile.vps-tools 1073741824
+      [[ ! -e /swapfile.vps-tools ]]
+      replace_swap /swapfile 0
+      [[ -z $(swapon --show=NAME --noheadings) && ! -e /swapfile ]]
+      ! grep -q '^/swapfile ' /etc/fstab || exit 1
+      configure_swap
+      swapon --show=NAME --noheadings | grep -Fxq /swapfile
+    )
+    echo 'PASS: real SWAP grow, shrink, delete and recreate'
     ;;
   recovery)
     # Fault simulation is explicitly separate from the real successful installation.
