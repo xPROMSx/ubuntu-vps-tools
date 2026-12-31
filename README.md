@@ -17,8 +17,16 @@ On amd64 the installer replaces Ubuntu mirrors with archive.ubuntu.com and secur
 After installation run `sudo vps-tools` for the menu or `sudo vps-tools --swap` for swap only.
 Resize alternates between /swapfile and /swapfile.vps-tools. Keep 2 GiB free beyond the new file.
 Explicit `--reboot` schedules a restart 30 seconds after success even without a package request.
-Daily checks run at 02:40 and 02:50 Moscow time. Required unattended reboot is scheduled for 03:13 local time.
-Refreshing APT enables unattended nginx.org Stable updates when only that branch is configured. No repository is installed.
+With standalone update policy, daily checks run at 02:40 and 02:50 Moscow time. Required unattended reboot is scheduled for 03:13 local time.
+In that mode refreshing APT enables unattended nginx.org Stable updates when only that branch is configured. No repository is installed.
+
+A configured or active swap source suppresses automatic creation. In the swap menu confirm ownership of an existing standard file before replacing or deleting it. A single ordinary active disk partition with a matching fstab entry can coexist with an additional file. Option 7 comments the entry with its swap UUID and restores the original options on request. Disabling keeps the partition and frees no disk space. Check after reboot. If systemd can rediscover a root-disk GPT swap partition, the menu preserves it and still allows an additional file.
+
+Adding a file suppresses automatic GPT swap discovery. For a partition that relies on discovery alone, the menu adds a marked UUID entry alongside the file in one fstab update. Deleting the file restores discovery when the marked entry still matches and systemd confirms activation at boot. Existing administrator entries keep their options. The menu checks memory against the file being removed and keeps the old file until systemd reload and verification succeed. Stop for manual review if device names change, another generator enables swap, or storage or resume settings are ambiguous. Re-enabling alongside a VPM file can block resizing in VPM.
+
+VPM update policies (including disabled installation) keep their timers, origins and reboot choice. Without system policy files the bootstrap uses its own defaults. Existing bootstrap files stay in place for policy restoration. Review conflicting policies with `apt-config dump` and `systemctl list-timers`. Inactive UFW on a VPM installation needs a manual decision because the OS does not record who disabled it. Active rules are audited in place. Package upgrades and reboots may interrupt connections.
+
+Network tuning respects explicit sysctl settings, keeps larger buffers and selects available BBR from stock CUBIC. Upgrading removes old managed TFO and qdisc assignments without resetting live values. Recheck after reboot.
 
 Update SSH keys on the server:
 
