@@ -267,6 +267,9 @@ manage_swap() {
       lsblk -dn -o NAME,TYPE,SIZE "$device" || return 1
       [[ "$mode" == off ]] || neighbour=$device
       case "$mode" in
+        gpt)
+          printf '  Раздел подключается автоматически по GPT. Постоянное отключение недоступно.\n'
+          printf '  Выбирая размер файла, вы также добавите раздел по UUID в fstab, чтобы сохранить его после перезагрузки.\n' ;;
         auto) printf '  Система может включить этот раздел при загрузке по GPT. Постоянное отключение недоступно.\n' ;;
         on) printf '  Автоподключение через fstab включено.\n' ;;
         off) printf '  Автоподключение отключено.\n' ;;
@@ -298,7 +301,7 @@ manage_swap() {
     case "$choice" in
       0) return 0 ;;
       7)
-        [[ -n "$device" && "$mode" != auto ]] || continue
+        [[ "$mode" == on || "$mode" == off ]] || continue
         printf '  Изменить состояние %s? Введите ДА: ' "$device"
         IFS= read -r confirm || return 0
         [[ "$confirm" == ДА ]] || continue
@@ -310,24 +313,16 @@ manage_swap() {
       *) continue ;;
     esac
     (( ! foreign )) || continue
-    if [[ -z "$target" ]]; then
-      checked=$(swap_partition) && [[ "$checked" == "$partition" ]] || return 1
-      configure_swap "$neighbour"
-      if [[ ${SUMMARY_STATE[swap]} == ok ]]; then systemctl daemon-reload || return 1; fi
-      printf '  %s\n' "${SUMMARY_DETAIL[swap]}"
-    else
-      local inode
+    local inode=''
+    if [[ -n "$target" ]]; then
       inode=$(stat -c '%d:%i' "$target") || return 1
       printf '  Подтвердите, что %s ваш. Заменить или удалить этот файл? Введите ДА: ' "$target"
       IFS= read -r confirm || return 0
       [[ "$confirm" == ДА ]] || continue
-      checked=$(swap_partition) && [[ "$checked" == "$partition" ]] || return 1
-      (backup_file /etc/fstab) || return 1
-      if ! replace_swap "$target" "$SWAP_BYTES" "$neighbour" "$inode"; then
-        printf '  Операция не завершена. Проверьте swapon --show и /etc/fstab.\n' >&2
-        return 1
-      fi
     fi
+    checked=$(swap_partition) && [[ "$checked" == "$partition" ]] || return 1
+    (backup_file /etc/fstab) || return 1
+    replace_swap "$target" "$SWAP_BYTES" "$neighbour" "$inode" "$uuid" "$mode" || return 1
   done
 }
 
@@ -464,7 +459,7 @@ if not rows:
         require(Path(dev).is_block_device() and auto_discovery(dev))
         uuid = run('blkid','-s','UUID','-o','value',dev)
         require(identity(uuid) == dev and units(automatic=True) == 1)
-        print(dev, uuid, 'auto')
+        print(dev, uuid, 'gpt')
     else:
         require(units() == 0)
     sys.exit(0)
@@ -541,7 +536,7 @@ swap_configured() {
 
 # Alternate names so an active swap inode never has to be renamed or unlinked.
 replace_swap() {
-  python3 - "$1" "$2" "${3:-}" "${4:-}" <<'PY'
+  python3 - "$1" "$2" "${3:-}" "${4:-}" "${5:-}" "${6:-}" <<'PY'
 import os, pathlib, signal, stat, subprocess, sys, tempfile
 
 def run(*args):
@@ -551,75 +546,183 @@ def check(ok, message):
     if not ok:
         raise SystemExit(message)
 
-def active():
-    return run('swapon', '--show=NAME', '--noheadings').splitlines()
+def usage():
+    result = {}
+    for row in run('swapon', '--show=NAME,USED', '--bytes', '--noheadings', '--raw').splitlines():
+        path, used = row.rsplit(None, 1)
+        check(path not in result and used.isdecimal(), 'Unexpected swap usage')
+        result[path] = int(used)
+    return result
 
-old = pathlib.Path(sys.argv[1])
+def same_file(path, saved):
+    return path is not None and os.path.samestat(saved, path.lstat())
+
+def verify_boot(expected, automatic):
+    # Verify the units loaded by PID 1 and their links into swap.target.
+    loaded = set()
+    for folder in ('/run/systemd/generator', '/run/systemd/generator.late'):
+        root = pathlib.Path(folder)
+        for link in root.glob('swap.target.*/*.swap'):
+            props = run('systemctl', 'show', link.name, '-p', 'What,FragmentPath,LoadState')
+            values = dict(line.split('=', 1) for line in props.splitlines())
+            check(values['LoadState'] == 'loaded' and values['FragmentPath'] == str(root / link.name),
+                  'Unexpected swap unit')
+            path = os.path.realpath(values['What'])
+            if path == neighbour:
+                check(folder.endswith('.late') == automatic, 'Unexpected partition activation')
+            check(path not in loaded, 'Duplicate swap units')
+            loaded.add(path)
+    check(loaded == expected, 'Cannot verify swap.target')
+
+def publish(before, saved, after):
+    fd, name = tempfile.mkstemp(dir=tab.parent, prefix='.fstab-swap.')
+    os.close(fd)
+    stage = pathlib.Path(name)
+    try:
+        run('cp', '-p', '--', tab, stage)
+        stage.write_bytes(after)
+        staged = stage.lstat()
+        check(same_file(tab, saved) and tab.read_bytes() == before, 'fstab changed')
+        os.replace(stage, tab)
+        return staged
+    finally:
+        stage.unlink(missing_ok=True)
+
+def check_memory():
+    current = usage()
+    check(set(current) == initial and same_file(old, st), 'Swap file changed')
+    used = current[str(old)]
+    available = int(next(s.split()[1] for s in pathlib.Path('/proc/meminfo').read_text().splitlines()
+                         if s.startswith('MemAvailable:'))) * 1024
+    check(not used or available + size >= used + 128*1024**2, 'Недостаточно памяти')
+
+def verify_partition():
+    if neighbour:
+        check(os.path.realpath('/dev/disk/by-uuid/' + uuid) == neighbour and
+              run('blkid', '-p', '-s', 'UUID', '-o', 'value', neighbour) == uuid,
+              'Swap partition changed')
+
+old = pathlib.Path(sys.argv[1]) if sys.argv[1] else None
 size = int(sys.argv[2])
+neighbour, inode, uuid, mode = sys.argv[3:7]
 paths = [pathlib.Path('/swapfile'), pathlib.Path('/swapfile.vps-tools')]
-new, = [p for p in paths if p != old]
+check(old in paths or (old is None and size), 'Unexpected target')
+new = paths[1] if old == paths[0] else paths[0]
 tab = pathlib.Path('/etc/fstab')
-st = old.lstat()
-others = set(sys.argv[3:4]) - {''}
-if len(sys.argv) > 4 and sys.argv[4]:
-    check(sys.argv[4] == f'{st.st_dev}:{st.st_ino}', 'Swap file changed')
-check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == st.st_gid == 0
-      and stat.S_IMODE(st.st_mode) == 0o600 and set(active()) == others | {str(old)}, 'Unexpected swap state')
-check(stat.S_ISREG(tab.lstat().st_mode) and not os.path.lexists(new), 'Unexpected files')
+original = tab.lstat()
+check(stat.S_ISREG(original.st_mode) and original.st_nlink == 1 and
+      not os.path.lexists(new), 'Unexpected files')
 data = tab.read_bytes()
-line = f'{old} none swap sw 0 0'.encode()
-check([s for s in data.splitlines() if s.split()[:1] in ([bytes(old)], [bytes(new)])] == [line],
-      'Unexpected fstab entries')
-if st.st_size == size:
-    print('Этот размер уже установлен.')
-    sys.exit(0)
+others = {neighbour} if neighbour else set()
+initial = others | ({str(old)} if old else set())
+expected = others | ({str(new)} if size else set())
+check(set(usage()) == initial, 'Unexpected swap state')
+verify_partition()
+line = f'{old} none swap sw 0 0'.encode() if old else None
+rows = data.splitlines(keepends=True)
+file_rows = [s.rstrip(b'\r\n') for s in rows if s.split()[:1] in ([bytes(paths[0])], [bytes(paths[1])])]
+check(file_rows == ([line] if old else []), 'Unexpected fstab entries')
+if old:
+    st = old.lstat()
+    check(not inode or inode == f'{st.st_dev}:{st.st_ino}', 'Swap file changed')
+    check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == st.st_gid == 0
+          and stat.S_IMODE(st.st_mode) == 0o600, 'Unexpected swap file')
+    if st.st_size == size:
+        print('Этот размер уже установлен.')
+        sys.exit(0)
+    check_memory()
+else:
+    check(not os.path.lexists(paths[1]), 'Unexpected swap file')
 if size:
     check(run('findmnt','-n','-o','FSTYPE','-T','/') in ('ext4','xfs'), 'Unsupported filesystem')
     fs = os.statvfs('/')
     check(fs.f_bavail * fs.f_frsize >= size + 2**31, 'Недостаточно места на диске')
-used = sum(map(int,run('swapon','--show=USED','--bytes','--noheadings').split()))
-available = int(next(s.split()[1] for s in pathlib.Path('/proc/meminfo').read_text().splitlines()
-                     if s.startswith('MemAvailable:'))) * 1024
-check(not used or available + size >= used + 128*1024**2, 'Недостаточно памяти')
-entry = f'{new} none swap sw 0 0'.encode() if size else b''
-updated = b''.join(entry + b'\n' if s.rstrip(b'\r\n') == line else s
-                   for s in data.splitlines(keepends=True))
+
+# An explicit file suppresses systemd GPT swap discovery. Pair it with one
+# tagged UUID entry, keeping kernel-assigned priorities automatic.
+automatic = mode == 'gpt'
+pin = f'UUID={uuid} none swap sw 0 0 # vps-tools GPT swap\n'.encode()
+entry = f'{new} none swap sw 0 0\n'.encode() if size else b''
+swap_rows = [s for s in rows if s.split(b'#')[0].split()[2:3] == [b'swap']]
+check(len(swap_rows) == int(bool(old)) + int(bool(neighbour) and not automatic),
+      'Unexpected swap entries')
+restore_auto = not size and mode == 'auto' and pin in rows
+if automatic:
+    check(neighbour and not old, 'Unexpected GPT state')
+    priority = int(run('swapon', '--show=PRIO', '--noheadings'))
+    check(priority < 0, 'Unexpected GPT priority')
+if old:
+    updated = b''.join(entry if s.rstrip(b'\r\n') == line else s for s in rows
+                       if not (restore_auto and s == pin))
+else:
+    separator = b'\n' if data and not data.endswith(b'\n') else b''
+    updated = data + separator + (pin if automatic else b'') + entry
+
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
-fd, name = tempfile.mkstemp(dir=tab.parent, prefix='.fstab-swap.')
-os.close(fd)
-stage = pathlib.Path(name)
-owned = None
-committed = False
+owned = published = None
 try:
-    run('cp','-p','--',tab,stage)
-    stage.write_bytes(updated)
     if size:
-        with os.fdopen(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as f:
-            owned = os.fstat(f.fileno())
-            os.fchmod(f.fileno(), 0o600)
-            os.posix_fallocate(f.fileno(), 0, size)
-        run('mkswap',new)
-        run('swapon',new)
-        check(str(new) in active(), 'Cannot verify new swap')
-    check(tab.read_bytes() == data and os.path.samestat(st, old.lstat()), 'State changed')
-    run('swapoff',old)
-    check(set(active()) == others | ({str(new)} if size else set()), 'Cannot verify swapoff')
-    os.replace(stage,tab)
-    committed = True
-    check(tab.read_bytes() == updated and os.path.samestat(st, old.lstat()), 'Verify fstab and swap')
-    run('systemctl','daemon-reload')
-    old.unlink()
-    print('SWAP обновлён.' if size else 'SWAP удалён.')
-finally:
-    stage.unlink(missing_ok=True)
-    if not committed:
-        if str(old) not in active():
-            run('swapon',old)
-        if owned and os.path.samestat(owned, new.lstat()):
-            if str(new) in active():
-                run('swapoff',new)
-            if str(new) not in active():
-                new.unlink()
+        fd, name = tempfile.mkstemp(dir=new.parent, prefix='.swapfile-bootstrap.')
+        temp = pathlib.Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                os.fchmod(fd, 0o600)
+                os.posix_fallocate(fd, 0, size)
+                allocated = os.fstat(fd)
+            check(allocated.st_size == size, 'Swap allocation failed')
+            run('mkswap', temp)
+            os.link(temp, new)
+            owned = allocated
+        finally:
+            temp.unlink(missing_ok=True)
+        check(same_file(new, owned) and new.stat().st_nlink == 1, 'Swap file changed')
+        run('swapon', new)
+        check(set(usage()) == initial | {str(new)}, 'Cannot verify new swap')
+    verify_partition()
+    if old:
+        check(same_file(old, st) and tab.read_bytes() == data, 'State changed')
+        run('swapoff', old)
+    check(set(usage()) == expected, 'Unexpected active swap')
+    published = publish(data, original, updated)
+    run('systemctl', 'daemon-reload')
+    verify_boot(expected, restore_auto)
+    check(same_file(tab, published) and tab.read_bytes() == updated and set(usage()) == expected,
+          'Cannot verify swap changes')
+    if size:
+        check(same_file(new, owned), 'New swap file changed')
+    if old:
+        check(same_file(old, st), 'Old swap file changed')
+        old.unlink()
+except BaseException as error:
+    try:
+        if old:
+            check(same_file(old, st), 'Old swap file changed')
+            if str(old) not in usage():
+                run('swapon', old)
+        if published:
+            publish(updated, published, data)
+        check(tab.read_bytes() == data, 'fstab changed')
+        run('systemctl', 'daemon-reload')
+        verify_boot(initial, automatic)
+        check(initial <= set(usage()) and tab.read_bytes() == data, 'Original swap unavailable')
+        if owned:
+            check(same_file(new, owned), 'New swap file changed')
+            if str(new) in usage():
+                run('swapoff', new)
+            check(set(usage()) == initial and same_file(new, owned), 'Cannot clean up new swap')
+            new.unlink()
+        check(set(usage()) == initial and tab.read_bytes() == data, 'Rollback verification failed')
+    except BaseException:
+        print('Откат неполный. Проверьте swapon --show, /etc/fstab, swap.target и резервную копию.',
+              file=sys.stderr)
+        for path in paths:
+            print(path, 'есть' if os.path.lexists(path) else 'отсутствует', file=sys.stderr)
+        print('fstab:', 'исходный' if tab.is_file() and tab.read_bytes() == data else 'изменён', file=sys.stderr)
+        for active_name in usage():
+            print('Активен:', active_name if active_name in map(str, paths) else 'другой источник', file=sys.stderr)
+        sys.exit(1)
+    sys.exit('Операция отменена. Прежний SWAP восстановлен. ' + type(error).__name__)
+print('SWAP обновлён.' if size else 'Файл SWAP удалён.')
 PY
 }
 
@@ -743,7 +846,6 @@ backup_file() {
 
 
 configure_swap() {
-  local neighbour=${1:-}
   local active filesystem available configured temporary='' fstab_temporary='' reason='' owned_inode=''
   if [[ "$CONFIGURE_SWAP" -eq 0 ]]; then
     summary_set swap info "skipped by --noswap"
@@ -754,7 +856,7 @@ configure_swap() {
   elif [[ "$CONFIGURE_SWAP" == 2 && -z "$active" ]]; then
     summary_set swap info "creation skipped; check configured swap and units"
     return 0
-  elif [[ "$active" != "$neighbour" ]]; then
+  elif [[ -n "$active" ]]; then
     summary_set swap info "existing swap preserved"
     return 0
   elif [[ -e /swapfile.vps-tools || -L /swapfile.vps-tools || -e /swapfile || -L /swapfile ]]; then
@@ -765,7 +867,7 @@ configure_swap() {
     reason='skipped; could not read /etc/fstab'
   elif [[ -n "$configured" ]]; then
     reason='skipped; existing /swapfile fstab entry requires manual review'
-  elif [[ -z "$neighbour" ]] && swap_configured; then
+  elif swap_configured; then
     summary_set swap info "configured swap preserved; check fstab and swap units"
     return 0
   elif ! filesystem=$(findmnt -n -o FSTYPE -T /); then

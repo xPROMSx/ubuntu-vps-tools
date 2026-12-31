@@ -1,5 +1,7 @@
 """Fast argument/validation tests: no bootstrap execution or system changes."""
+import contextlib
 import errno
+import io
 import os
 import pathlib
 import pty
@@ -1386,51 +1388,163 @@ with tempfile.TemporaryDirectory() as directory:
             assert 'site=nginx.org,component=nginx' in rule.read_text()
     print('PASS: isolated nginx stable, mixed, mainline and absent sources')
 
-# Exercise only simulated swap commands and files; never call host swapon/swapoff.
-with tempfile.TemporaryDirectory() as directory:
-    path = pathlib.Path(directory)
-    src = SOURCE.split('replace_swap() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
-    src = src.replace("'/swapfile", repr(directory + '/swapfile')[:-1])
-    src = src.replace("'/etc/fstab'", repr(str(path / 'fstab')))
-    src = src[:src.index('def run(')] + r'''
-def run(*args):
-    op = args[0]
-    if op == 'findmnt': return 'ext4'
-    if op == 'swapon' and args[1] == '--show=USED': return '0'
-    if op == 'swapon' and args[1] == '--show=NAME': return '\n'.join(devices)
-    if op == 'swapon': devices.append(str(args[1]))
-    elif op == 'swapoff':
-        if fault and args[1] == old: raise RuntimeError('simulated swapoff failure')
-        devices.remove(str(args[1]))
-    elif op == 'cp': args[-1].write_bytes(args[-2].read_bytes())
-    elif op not in ('mkswap','systemctl'): raise AssertionError(op)
-''' + src[src.index('def check('):]
-    src = src.replace('signal.pthread_sigmask(', '# signal.pthread_sigmask(')
-    src = src.replace('os.statvfs(\'/\')', 'os.statvfs(tab.parent)')
-    old = path / 'swapfile'
-    new = path / 'swapfile.vps-tools'
-    old.write_bytes(b'original')
-    old.chmod(0o600)
-    # Non-root CI owns the fixture; keep all other validation active.
-    src = src.replace('st.st_uid == st.st_gid == 0', 'st.st_uid == os.getuid()')
-    tab = path / 'fstab'
-    original = f'# preserved\n{old} none swap sw 0 0\n'
-    tab.write_text(original)
-    devices = [str(old)]
-    src = src.replace('sys.argv[3:4]', '[]').replace('len(sys.argv) > 4', 'False')
-    src = src.replace('sys.argv[1]', repr(str(old))).replace('sys.argv[2]', "'4096'")
-    for fault in (True, False):
+# Exercise the actual manual file transaction against temporary files and
+# simulated kernel / systemd state. No real swap commands may escape the double.
+def file_transaction(before, size, fault='', target=0, adjacent=0, reverse=False, partition=True, pinned=False):
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        tab = root / 'fstab'
+        old = root / 'swapfile'
+        new = root / 'swapfile.vps-tools' if before else old
+        device = str(root / 'disk') if partition else ''
+        if partition:
+            (root / 'uuid').symlink_to(device)
+        if before:
+            old.write_bytes(b'x' * before)
+            old.chmod(0o600)
+        identity = f'{old.stat().st_dev}:{old.stat().st_ino}' if before else ''
+        initial = '# preserved\n'
+        if partition and before:
+            options = 'sw 0 0 # vps-tools GPT swap' if pinned else 'sw,pri=7 0 0'
+            initial += f'UUID=fixture none swap {options}\n'
+        if before:
+            initial += f'{old} none swap sw 0 0\n'
+        tab.write_text(initial)
+        mem = root / 'meminfo'
+        mem.write_text('MemAvailable: 307200 kB\n')
+        devices = {}
+        if partition:
+            devices[device] = adjacent * 2**20
+        if before:
+            devices[str(old)] = target * 2**20
+        saved = devices.copy()
+        calls = []
+        loaded = {}
+        installed = []
+
+        def command(*args):
+            op = args[0]
+            if op == 'findmnt':
+                return 'ext4'
+            if op == 'blkid':
+                return 'fixture'
+            if op == 'swapon' and args[1] == '--show=PRIO':
+                return '-2'
+            if op == 'swapon' and args[1] == '--show=NAME,USED':
+                rows = [f'{name} {used}' for name, used in devices.items()]
+                if fault == 'duplicate':
+                    rows += rows
+                return '\n'.join(reversed(rows) if reverse else rows)
+            calls.append(op)
+            if op == 'swapon':
+                devices[str(args[1])] = 0
+            elif op == 'swapoff':
+                if fault == 'swapoff' and args[1] == old:
+                    raise RuntimeError('swapoff')
+                devices.pop(str(args[1]))
+            elif op == 'cp':
+                args[-1].write_bytes(args[-2].read_bytes())
+            elif op == 'systemctl' and args[1] == 'daemon-reload':
+                installed.append(tab.read_text())
+                if fault == 'concurrent':
+                    tab.write_text('# external change\n')
+                if fault in ('incomplete', 'concurrent') or (fault == 'reload' and len(installed) == 1):
+                    raise RuntimeError('reload')
+                for link in loaded.values():
+                    link.unlink()
+                loaded.clear()
+                for row in tab.read_text().splitlines():
+                    if not row or row.startswith('#'):
+                        continue
+                    name = row.split()[0]
+                    path = device if name.startswith('UUID=') else name
+                    loaded[path] = root / 'generator/swap.target.wants' / (pathlib.Path(path).name + '.swap')
+                if device and device not in loaded:
+                    loaded[device] = root / 'generator.late/swap.target.wants/disk.swap'
+                for link in loaded.values():
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.touch()
+            elif op == 'systemctl' and args[1] == 'show':
+                if fault == 'verify' and len(installed) == 1:
+                    return 'LoadState=failed'
+                path, link = next((p, l) for p, l in loaded.items() if l.name == args[2])
+                return f'LoadState=loaded\nWhat={path}\nFragmentPath={link.parent.parent / link.name}'
+            elif op != 'mkswap':
+                raise AssertionError(args)
+
+        def publish_file(stage, dest):
+            if fault == 'publish':
+                raise OSError('publish')
+            os.replace(stage, dest)
+
+        src = SOURCE.split('replace_swap() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+        src = src[:src.index('def run(')] + 'run = command\n' + src[src.index('def check('):]
+        for path in ('/swapfile', '/etc/fstab', '/proc/meminfo', '/run/systemd/generator'):
+            src = src.replace(path, str(root / pathlib.Path(path).name))
+        src = src.replace("'/dev/disk/by-uuid/' + uuid", repr(str(root / 'uuid')))
+        src = src.replace('signal.pthread_sigmask(', '# signal.pthread_sigmask(')
+        src = src.replace('st.st_uid == st.st_gid == 0', 'st.st_uid == os.getuid()')
+        src = src.replace('sys.argv[', 'arguments[').replace('os.replace(stage, tab)', 'publish_file(stage, tab)')
+        args = ['-', str(old) if before else '', str(size), device, identity, 'fixture', 'on' if before else 'gpt']
+        if pinned:
+            args[-1] = 'auto'
+        if fault == 'inode':
+            args[4] = 'changed'
+        diagnostic = io.StringIO()
         try:
-            exec(src, dict(devices=devices, fault=fault))
-        except RuntimeError as exc:
-            assert fault and str(exc) == 'simulated swapoff failure'
-        if fault:
-            assert devices == [str(old)] and old.read_bytes() == b'original'
-            assert tab.read_text() == original and not new.exists()
+            with contextlib.redirect_stderr(diagnostic):
+                exec(src, dict(arguments=args, command=command, publish_file=publish_file))
+        except SystemExit as error:
+            assert fault, error
+            if fault in ('incomplete', 'concurrent'):
+                assert 'Откат неполный' in diagnostic.getvalue()
+                assert error.code == 1 and old.is_file() and str(old) in devices
+                if size:
+                    assert new.exists() and str(new) in devices
+                assert tab.read_text() == ('# external change\n' if fault == 'concurrent' else initial)
+                return
+            if fault in ('memory', 'duplicate', 'inode'):
+                assert not calls
+                if fault == 'memory':
+                    assert 'Недостаточно памяти' in str(error)
+            else:
+                assert 'восстановлен' in str(error)
+                assert set(loaded) == set(saved)
+            assert tab.read_text() == initial and set(devices) == set(saved)
+            if before:
+                assert old.read_bytes() == b'x' * before
+            assert not new.exists()
         else:
-            assert devices == [str(new)] and not old.exists()
-            assert tab.read_text() == original.replace(str(old), str(new))
-    print('PASS: isolated SWAP replacement and swapoff rollback simulation')
+            assert not fault
+            expected = ({device} if partition else set()) | ({str(new)} if size else set())
+            assert set(devices) == set(loaded) == expected
+            assert not before or not old.exists()
+            if size:
+                assert new.stat().st_size == size and f'{new} none swap sw 0 0' in tab.read_text()
+            if pinned and not size:
+                assert tab.read_text() == '# preserved\n'
+            elif partition:
+                assert tab.read_text().count('UUID=fixture ') == 1
+                assert ('pri=7' if before and not pinned else '# vps-tools GPT swap') in tab.read_text()
+        assert not list(root.glob('.fstab-swap.*')) and not list(root.glob('.swapfile-bootstrap.*'))
+
+
+for prior, requested in ((0, 4096), (4096, 8192), (8192, 4096), (4096, 0)):
+    for failure in ('publish', 'reload', 'verify'):
+        file_transaction(prior, requested, failure)
+    if prior:
+        for failure in ('swapoff', 'incomplete', 'concurrent', 'duplicate', 'inode'):
+            file_transaction(prior, requested, failure)
+    file_transaction(prior, requested)
+file_transaction(4096, 8192, pinned=True)
+file_transaction(4096, 0, pinned=True)
+file_transaction(4096, 0, 'reload', pinned=True)
+file_transaction(4096, 0, adjacent=512)
+file_transaction(4096, 0, 'memory', target=512)
+file_transaction(4096, 0, target=100, adjacent=512, reverse=True)
+file_transaction(4096, 0, 'memory', target=512, adjacent=10, reverse=True)
+file_transaction(4096, 8192, partition=False)
+print('PASS: manual swap file transactions, rollback and per-file memory reserve')
 
 # Exercise the actual planner and transaction on disposable source files only.
 for series in ('noble', 'resolute'):
