@@ -172,11 +172,13 @@ begin_transaction() { echo ACTIVATION_REACHED; exit 0; }
 
 # Isolated swap simulations: redirect only this helper's paths to a disposable
 # directory. No real mkswap/swapon or host configuration writes are performed.
-swap = re.search(r"^configure_swap\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
+swap = re.search(r"^swap_configured\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group() + "\n" + re.search(r"^configure_swap\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
 cases = (
     ("size3", "swap_size 5; FREE=5368709120", "ok", "3 GiB active; persistent"),
     ("create", "", "ok", "1 GiB active; persistent"),
     ("xfs", "FS=xfs", "ok", "1 GiB active; persistent"),
+    ("unit", "", "info", "configured swap preserved"),
+    ("uuid", "echo 'UUID=fixture none swap noauto 0 0' >> \"$SWAP_TEST_FSTAB\"", "info", "configured swap preserved"),
     ("active", "ACTIVE=/dev/zram0", "info", "existing swap preserved"),
     ("noswap", "parse_args --noswap", "info", "skipped by --noswap"),
     ("space", "FREE=3221225471", "warn", "need 1 GiB plus 2 GiB free"),
@@ -199,6 +201,10 @@ with tempfile.TemporaryDirectory() as directory:
         helper = helper.replace("/.swapfile-bootstrap.", str(path / ".swapfile-bootstrap."))
         helper = helper.replace("/etc/.fstab-swap.", str(path / ".fstab-swap."))
         mocks = r'''
+systemctl() {
+  [[ $1 == list-unit-files ]] || return 1
+  if [[ $SWAP_TEST_CASE == unit ]]; then echo 'example.swap enabled enabled'; fi
+}
 FS=ext4 FREE=4294967296 ACTIVE=''
 printf '# preserved fstab\n' > "$SWAP_TEST_FSTAB"
 printf foreign > "$SWAP_TEST_DIR/foreign"
@@ -395,6 +401,7 @@ with tempfile.TemporaryDirectory() as directory:
         configure_unattended_upgrades configure_ufw configure_fail2ban configure_journald wait_package_manager
     '''.split())
     code = prefix + isolated + '\n' + mocks + f'''
+swap_configured() {{ return 1; }}
 configure_ubuntu_pro() {{ :; }}
 read() {{
   if [[ ${{*: -1}} == choice ]]; then SECONDS=120; fi
@@ -1396,7 +1403,7 @@ def run(*args):
         if fault and args[1] == old: raise RuntimeError('simulated swapoff failure')
         devices.remove(str(args[1]))
     elif op == 'cp': args[-1].write_bytes(args[-2].read_bytes())
-    elif op != 'mkswap': raise AssertionError(op)
+    elif op not in ('mkswap','systemctl'): raise AssertionError(op)
 ''' + src[src.index('def check('):]
     src = src.replace('signal.pthread_sigmask(', '# signal.pthread_sigmask(')
     src = src.replace('os.statvfs(\'/\')', 'os.statvfs(tab.parent)')
@@ -1410,6 +1417,7 @@ def run(*args):
     original = f'# preserved\n{old} none swap sw 0 0\n'
     tab.write_text(original)
     devices = [str(old)]
+    src = src.replace('sys.argv[3:4]', '[]').replace('len(sys.argv) > 4', 'False')
     src = src.replace('sys.argv[1]', repr(str(old))).replace('sys.argv[2]', "'4096'")
     for fault in (True, False):
         try:
@@ -1472,3 +1480,90 @@ configure_ubuntu_archives
         run(code, env=env)
         assert before == (target.stat().st_ino, legacy.stat().st_ino)
         print('PASS: official archive migration, vendor preservation, rollback and repeat', series)
+
+# The live audit accepts harmless grants. Activation retains its stricter gate.
+with tempfile.TemporaryDirectory() as directory:
+    rules = pathlib.Path(directory) / 'rules'
+    for family in ('ufw', 'ufw6'):
+        chain = f'-A {family}-user-input '
+        ssh = chain + '-p tcp -m tcp --dport 22 -j ACCEPT\n'
+        grants = ''.join(chain + f'-p {proto} -m {proto} --dport {port} -j ACCEPT\n'
+                         for proto, port in [('udp',443), ('tcp',443), ('tcp',80), ('udp',12345)])
+        check = prefix + f'DETECTED_SSH_PORTS=(22); ufw_ssh_rules_ok {rules} {family}'
+        rules.write_text(grants + ssh)
+        run(check + ' audit')
+        run(check, success=False)
+        for block in ('-p tcp --dport 22 -j DROP', '-j REJECT', '-j custom', '-j ufw-user-limit'):
+            rules.write_text(grants + chain + block + '\n' + ssh)
+            run(check + ' audit', success=False)
+        rules.write_text(grants)
+        run(check + ' audit', success=False)
+    print('PASS: live UFW grants, SSH conflicts and independent strict activation gate')
+
+# Exercise ordinary APT drop-ins and systemd state in isolation.
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    parts = root / 'apt/apt.conf.d'
+    parts.mkdir(parents=True)
+    conf = root / 'apt.conf'
+    conf.write_text(f'Dir::Etc::Parts "{parts}";\nDir::Etc::main "/dev/null";\n')
+    env = {'APT_CONFIG': str(conf)}
+    policy = parts / '99zz-vpm'
+    nginx = parts / '91-proms-nginx'
+    nginx.write_text('// preserved\n')
+    timers = [root / f'systemd/system/{unit}.timer.d/90-vpm.conf'
+              for unit in ('apt-daily', 'apt-daily-upgrade')]
+    helpers = SOURCE[SOURCE.index('external_updates() {'):SOURCE.index('require_root() {')]
+    code = prefix + helpers.replace('/etc/', directory + '/') + '\n'
+    run(code + 'external_updates', success=False, env=env)
+
+    def snapshot_policy():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in root.rglob('*') if p.is_file()}
+
+    def check_external(expected, active=True):
+        before = snapshot_policy()
+        run(code + 'systemctl() { return ' + ('0' if active else '1') + '; }; '
+            'external_updates; refresh_nginx_policy; configure_unattended_upgrades; '
+            '[[ ${#FAILED_CHECKS[@]} == 0 && ${SUMMARY_DETAIL[updates]} == *"' + expected + '"* ]]',
+            env=env)
+        assert before == snapshot_policy()
+
+    for timer in timers:
+        timer.parent.mkdir(parents=True)
+        timer.write_text('[Timer]\nOnCalendar=daily\n')
+        check_external('verify')
+    policy.write_text('APT::Periodic::Enable "1";\nAPT::Periodic::Update-Package-Lists "always";\n'
+                      'APT::Periodic::Unattended-Upgrade "always";\n')
+    check_external('timers active')
+    check_external('verify', active=False)
+    later = parts / '99zzz-test'
+    later.write_text('APT::Periodic::Update-Package-Lists "0";\n')
+    check_external('verify')
+    later.unlink()
+    for timer in timers:
+        timer.unlink()
+    policy.write_text('APT::Periodic::Unattended-Upgrade "0";\nUnattended-Upgrade::Automatic-Reboot "false";\n')
+    check_external('disabled')
+    policy.write_text('')
+    check_external('verify')
+    print('PASS: external APT policy, conflicts and nginx hook preservation')
+
+# Exercise the partition memory guard without block devices, mounts or pressure.
+with tempfile.TemporaryDirectory() as directory:
+    source = SOURCE.split('swap_partition() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+    guard = source[source.index('def set_active('):source.index('def verify(')]
+    require = source[source.index('def require('):source.index('def identity(')]
+    mem = pathlib.Path(directory) / 'meminfo'
+    guard = guard.replace("Path('/proc/meminfo')", "memory_file")
+    calls = []
+    env = dict(memory_file=mem, uuid='fixture', dev='device', identity=lambda _: 'device',
+               usage=lambda: {'device': (1024, 7)}, run=lambda *args: calls.append(args))
+    exec(require + guard, env)
+    for available in (1024, 512 * 1024):
+        mem.write_text(f'MemTotal: 1048576 kB\nMemAvailable: {available} kB\n')
+        try:
+            env['set_active'](False)
+        except SystemExit as exc:
+            assert 'Недостаточно памяти' in str(exc) and available == 1024
+        assert calls == ([] if available == 1024 else [('swapoff', 'device')])
+    print('PASS: isolated partition memory reserve and device-only swapoff')

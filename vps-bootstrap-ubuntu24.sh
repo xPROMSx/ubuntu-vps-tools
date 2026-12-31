@@ -114,12 +114,12 @@ Options:
   --noswap               Skip automatic 1 GiB swap creation; preserve existing swap.
   --nopro                Skip Ubuntu Pro setup without changing any subscription.
   --reboot               Schedule reboot in 30 seconds after successful cleanup.
-  --swap                 Interactive swap management only.
+  --swap                 Interactive file management and reversible fstab swap partition control.
   -h, --help             Show help.
 
 Environment overrides:
   TIMEZONE='Europe/Moscow'
-  AUTO_REBOOT_TIME='03:13'
+  AUTO_REBOOT_TIME='03:13'  (standalone policy only; VPM policy is preserved)
   SSH_PORT='22'
   IGNORE_IPS='127.0.0.1/8 ::1 x.x.x.x'
   UBUNTU_PRO_TOKEN='your-token'
@@ -204,6 +204,7 @@ select_bootstrap_mode() {
         [1-4])
           CONFIGURE_PRO=$((choice < 3))
           RUN_REBOOT=$((choice % 2 == 0))
+          if swap_configured; then CONFIGURE_SWAP=2; return 0; fi
           printf '\n%s  НАСТРОЙКА SWAP%s\n' "$cyan" "$reset"
           swap_choices
           printf '\n  6. Не создавать SWAP\n  0. Назад\n'
@@ -248,58 +249,269 @@ manage_swap() {
   check_os
   exec 9>/run/lock/vps-bootstrap-proms.lock || return 1
   flock -n 9 || die "Другая операция уже выполняется"
+  local partition device uuid mode name neighbour foreign checked
   local choice confirm active target SWAP_BYTES=0 SWAP_LABEL=''
   local -A SUMMARY_STATE=() SUMMARY_DETAIL=()
   while :; do
     printf '\n============================================================\n                     УПРАВЛЕНИЕ SWAP\n============================================================\n'
-    swapon --show=NAME,SIZE,USED || return 1
+    swapon --show=NAME,TYPE,SIZE,USED,PRIO || return 1
+    free -h | awk '/^Swap:/ {print "  Всего SWAP:", $2}'
     active=$(swapon --show=NAME --noheadings) || return 1
-    target=''
-    case "$active" in
-      /swapfile|/swapfile.vps-tools) target=$active ;;
-      '') ;;
-      *) printf '  Обнаружен другой SWAP. Изменения пропущены.\n'; return 0 ;;
-    esac
-    if [[ -n "$target" ]]; then
-      if grep -Fxq "$target none swap sw 0 0" /etc/fstab; then
-        printf '  Автоподключение включено\n'
-      else
-        printf '  Нет стандартной записи в fstab. Изменения пропущены.\n'
-        return 0
-      fi
+    if ! partition=$(swap_partition); then
+      printf '  Проверьте fstab, swap units и тип устройства. Изменения пропущены.\n'
+      return 0
     fi
-    swap_choices
-    [[ -z "$target" ]] || printf '\n  6. Удалить SWAP\n'
+    read -r device uuid mode <<< "$partition"
+    target='' neighbour='' foreign=0
+    if [[ -n "$device" ]]; then
+      lsblk -dn -o NAME,TYPE,SIZE "$device" || return 1
+      printf '  Раздел %s, автоподключение fstab: %s\n' "$device" "$mode"
+      [[ "$mode" != on ]] || neighbour=$device
+    fi
+    while IFS= read -r name; do
+      case "$name" in
+        '') ;;
+        /swapfile|/swapfile.vps-tools)
+          [[ -z "$target" ]] || return 1
+          target=$name ;;
+        *) [[ "$name" == "$neighbour" ]] || foreign=1 ;;
+      esac
+    done <<< "$active"
+    if (( foreign )); then
+      printf '  Внешний SWAP. Управление файлами недоступно.\n'
+      [[ "$mode" == off ]] || return 0
+    else
+      swap_choices
+      [[ -z "$target" ]] || printf '\n  6. Удалить файл SWAP\n'
+    fi
+    if [[ "$mode" == on ]]; then
+      printf '  7. Отключить раздел постоянно (место на диске не освободится)\n'
+    elif [[ "$mode" == off ]]; then
+      printf '  7. Вернуть раздел и его параметры (внешний SWAP ограничит изменение файла в VPM)\n'
+    fi
     printf '  0. Назад\n\n  Выбор: '
     IFS= read -r choice || return 0
     case "$choice" in
       0) return 0 ;;
-      [1-5]) swap_size "$choice" ;;
-      6)
-        [[ -n "$target" ]] || continue
-        printf '  Удалить %s? Введите ДА: ' "$target"
+      7)
+        [[ -n "$device" ]] || continue
+        printf '  Изменить состояние %s? Введите ДА: ' "$device"
         IFS= read -r confirm || return 0
         [[ "$confirm" == ДА ]] || continue
-        SWAP_BYTES=0 ;;
-      *) printf '  Неверный выбор.\n'; continue ;;
+        (backup_file /etc/fstab) || return 1
+        swap_partition "$device" "$uuid" "$mode" || return 1
+        continue ;;
+      [1-5]) swap_size "$choice" ;;
+      6) [[ -n "$target" ]] || continue; SWAP_BYTES=0 ;;
+      *) continue ;;
     esac
+    (( ! foreign )) || continue
     if [[ -z "$target" ]]; then
-      SUMMARY_STATE[swap]=''
-      configure_swap
+      checked=$(swap_partition) && [[ "$checked" == "$partition" ]] || return 1
+      configure_swap "$neighbour"
+      if [[ ${SUMMARY_STATE[swap]} == ok ]]; then systemctl daemon-reload || return 1; fi
       printf '  %s\n' "${SUMMARY_DETAIL[swap]}"
     else
+      local inode
+      inode=$(stat -c '%d:%i' "$target") || return 1
+      printf '  Подтвердите, что %s ваш. Заменить или удалить этот файл? Введите ДА: ' "$target"
+      IFS= read -r confirm || return 0
+      [[ "$confirm" == ДА ]] || continue
+      checked=$(swap_partition) && [[ "$checked" == "$partition" ]] || return 1
       (backup_file /etc/fstab) || return 1
-      if ! replace_swap "$target" "$SWAP_BYTES"; then
-        printf '  Операция не завершена. Проверь swapon --show и /etc/fstab.\n' >&2
+      if ! replace_swap "$target" "$SWAP_BYTES" "$neighbour" "$inode"; then
+        printf '  Операция не завершена. Проверьте swapon --show и /etc/fstab.\n' >&2
         return 1
       fi
     fi
   done
 }
 
+# A commented fstab entry carries the original options and stable swap UUID.
+# Only one simple partition with a single fstab generator unit is supported.
+swap_partition() {
+  python3 - "$@" <<'PY'
+import os, re, signal, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+def require(ok, reason='Неоднозначная конфигурация SWAP'):
+    if not ok:
+        raise SystemExit(reason)
+
+def identity(uuid):
+    require(re.fullmatch(r'[a-fA-F0-9-]{36}', uuid))
+    device = run('blkid','-c','/dev/null','-t','UUID='+uuid,'-o','device')
+    require(device.startswith('/dev/') and '\n' not in device and Path(device).is_block_device())
+    require(run('blkid','-p','-s','TYPE','-o','value',device) == 'swap')
+    kind, parent = run('lsblk','-dnro','TYPE,PKNAME',device).split()
+    require(kind == 'part' and run('lsblk','-dnro','TYPE','/dev/'+parent) == 'disk')
+    require(not any(Path('/sys/class/block',Path(device).name,'holders').iterdir()))
+    require(not any(row.split()[2] == Path('/sys/class/block',Path(device).name,'dev').read_text().strip()
+                    for row in Path('/proc/self/mountinfo').read_text().splitlines()))
+    require(Path('/sys/power/resume').read_text().strip() == '0:0' and
+            'resume=' not in Path('/proc/cmdline').read_text())
+    for path in Path('/etc/initramfs-tools/conf.d').glob('*'):
+        if path.is_file():
+            require(not re.search(r'^\s*RESUME=(?!none\s*$)',path.read_text(),re.M))
+    return device
+
+def units():
+    result = []
+    # systemctl returns 1 for an empty type filter. Include services as a control.
+    for row in run('systemctl','list-unit-files','--type=swap,service','--no-legend','--no-pager','--full').splitlines():
+        unit, status = row.split()[:2]
+        if not unit.endswith('.swap'):
+            continue
+        name = run('systemd-escape','--unescape','--path',unit[:-5])
+        if name in files or name in other_files:
+            continue
+        require(status == 'generated' and dev and os.path.realpath(name) == dev)
+        require(run('systemctl','show',unit,'-p','SourcePath','--value') == '/etc/fstab')
+        require(not run('systemctl','show',unit,'-p','DropInPaths','--value'))
+        result.append(unit)
+    return len(result)
+
+def usage():
+    return {fields[0]: (int(fields[3])*1024, int(fields[4])) for fields in
+            map(str.split,Path('/proc/swaps').read_text().splitlines()[1:])}
+
+def publish(before, after):
+    fd, name = tempfile.mkstemp(dir=tab.parent, prefix='.fstab-swap.')
+    try:
+        with os.fdopen(fd,'wb') as out:
+            out.write(after)
+            os.fchmod(out.fileno(),stat.S_IMODE(st.st_mode))
+            out.flush()
+            os.fsync(out.fileno())
+        require(tab.read_bytes() == before and not tab.is_symlink())
+        os.replace(name,tab)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+def set_active(on):
+    require(identity(uuid) == dev)
+    if on:
+        run('swapon','-o',opts,dev)
+    else:
+        used = usage()[dev][0]
+        mem = {k:int(v.split()[0])*1024 for k,v in (line.split(':',1) for line in
+               Path('/proc/meminfo').read_text().splitlines()) if k in ('MemAvailable','MemTotal')}
+        require(mem['MemAvailable'] >= used + max(128*1024**2,mem['MemTotal']//10),'Недостаточно памяти')
+        run('swapoff',dev)
+
+def verify(on):
+    current = usage()
+    require((dev in current) == on and units() == int(on))
+    if on and priority is not None:
+        require(current[dev][1] == priority)
+
+tab = Path('/etc/fstab')
+st = tab.lstat()
+require(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022 and st.st_nlink == 1)
+data = tab.read_bytes()
+files = {'/swapfile','/swapfile.vps-tools'}
+active = usage()
+# External regular files can coexist with a partition. The menu never edits them.
+other_files = {name for name in active if Path(name).is_file()} - files
+dev = None
+rows = []
+marker = b'# vps-tools swap-off '
+for line in data.splitlines(keepends=True):
+    if line.startswith(marker):
+        rows.append(line)
+        continue
+    fields = line.split(b'#')[0].split()
+    if fields[2:3] == [b'swap'] and os.fsdecode(fields[0]) not in files:
+        if os.fsdecode(fields[0]) in other_files:
+            continue
+        rows.append(line)
+if not rows:
+    require(not (set(active)-files) and units() == 0)
+    sys.exit(0)
+require(len(rows) == 1)
+row = rows[0]
+on = not row.startswith(marker)
+if on:
+    original = row
+    require(row.split()[0].startswith((b'/dev/', b'UUID=', b'PARTUUID=')))
+    candidate = os.fsdecode(row.split()[0])
+    if '=' in candidate:
+        candidate = run('findfs',candidate)
+    require(os.path.realpath(candidate) in active and Path(candidate).is_block_device())
+    uuid = run('blkid','-s','UUID','-o','value',candidate)
+else:
+    token, original = row[len(marker):].split(b' ',1)
+    uuid = token.decode()
+dev = identity(uuid)
+fields = original.split(b'#')[0].split()
+require(len(fields) in (4,6) and fields[1] in (b'none',b'swap') and fields[2] == b'swap')
+source, opts = os.fsdecode(fields[0]), fields[3].decode()
+require(source.startswith(('/dev/','UUID=','PARTUUID=')))
+resolved = run('findfs',source) if '=' in source else os.path.realpath(source)
+require(resolved == dev,'Имя устройства изменилось. Проверьте UUID и fstab вручную.')
+priority = None
+for item in opts.split(','):
+    if re.fullmatch(r'pri=\d+',item):
+        require(priority is None)
+        priority = int(item[4:])
+    else:
+        require(item in ('defaults','sw','discard','nofail'))
+require(set(active) <= files | other_files | {dev})
+verify(on)
+if len(sys.argv) == 1:
+    print(dev,uuid,'on' if on else 'off')
+    sys.exit(0)
+require(sys.argv[1:] == [dev,uuid,'on' if on else 'off'])
+
+# Removing the last swap entry can expose a root-disk GPT swap partition
+# to automatic discovery. Its generated unit name can change on every boot.
+if on and run('lsblk', '-dnro', 'PARTTYPE', dev).lower() == '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f':
+    root = run('findmnt', '-nro', 'SOURCE', '/')
+    parent = run('lsblk', '-dnro', 'PKNAME', dev)
+    if parent in run('lsblk', '-snro', 'KNAME', root).splitlines():
+        mask = Path('/etc/systemd/system-generators/systemd-gpt-auto-generator')
+        require(mask.is_symlink() and os.readlink(mask) == '/dev/null',
+                'GPT может заново включить раздел. Автообнаружение требует ручной проверки.')
+changed = data.replace(row,marker + uuid.encode() + b' ' + row if on else original,1)
+require(data.count(row) == 1)
+signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT, signal.SIGHUP, signal.SIGTERM})
+publish(data,changed)
+try:
+    run('systemctl','daemon-reload')
+    require(units() == int(not on),'Проверьте генераторы и swap units')
+    set_active(not on)
+    verify(not on)
+    require(tab.read_bytes() == changed)
+except BaseException:
+    try:
+        publish(changed,data)
+        run('systemctl','daemon-reload')
+        if (dev in usage()) != on:
+            set_active(on)
+        verify(on)
+    except BaseException:
+        sys.exit('Откат неполный. Проверьте swapon, fstab, swap units и резервную копию.')
+    sys.exit('Операция отменена. Прежний SWAP восстановлен. Проверьте память и swap units.')
+PY
+}
+
+swap_configured() {
+  local active units configured
+  active=$(swapon --show=NAME --noheadings) || return 0
+  [[ -z "$active" && -f /etc/fstab && ! -L /etc/fstab && -r /etc/fstab ]] || return 0
+  configured=$(awk '!/^[[:space:]]*#/ && $3=="swap" {print 1; exit}' /etc/fstab) || return 0
+  [[ -z "$configured" ]] || return 0
+  units=$(systemctl list-unit-files --type=swap,service --no-legend --no-pager --full |
+    awk '$1 ~ /[.]swap$/ && $2 ~ /^(generated|enabled|enabled-runtime)$/ {print $1}') || return 0
+  [[ -n "$units" ]]
+}
+
 # Alternate names so an active swap inode never has to be renamed or unlinked.
 replace_swap() {
-  python3 - "$1" "$2" <<'PY'
+  python3 - "$1" "$2" "${3:-}" "${4:-}" <<'PY'
 import os, pathlib, signal, stat, subprocess, sys, tempfile
 
 def run(*args):
@@ -318,8 +530,11 @@ paths = [pathlib.Path('/swapfile'), pathlib.Path('/swapfile.vps-tools')]
 new, = [p for p in paths if p != old]
 tab = pathlib.Path('/etc/fstab')
 st = old.lstat()
+others = set(sys.argv[3:4]) - {''}
+if len(sys.argv) > 4 and sys.argv[4]:
+    check(sys.argv[4] == f'{st.st_dev}:{st.st_ino}', 'Swap file changed')
 check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == st.st_gid == 0
-      and stat.S_IMODE(st.st_mode) == 0o600 and active() == [str(old)], 'Unexpected swap state')
+      and stat.S_IMODE(st.st_mode) == 0o600 and set(active()) == others | {str(old)}, 'Unexpected swap state')
 check(stat.S_ISREG(tab.lstat().st_mode) and not os.path.lexists(new), 'Unexpected files')
 data = tab.read_bytes()
 line = f'{old} none swap sw 0 0'.encode()
@@ -332,7 +547,7 @@ if size:
     check(run('findmnt','-n','-o','FSTYPE','-T','/') in ('ext4','xfs'), 'Unsupported filesystem')
     fs = os.statvfs('/')
     check(fs.f_bavail * fs.f_frsize >= size + 2**31, 'Недостаточно места на диске')
-used = int(run('swapon','--show=USED','--bytes','--noheadings'))
+used = sum(map(int,run('swapon','--show=USED','--bytes','--noheadings').split()))
 available = int(next(s.split()[1] for s in pathlib.Path('/proc/meminfo').read_text().splitlines()
                      if s.startswith('MemAvailable:'))) * 1024
 check(not used or available + size >= used + 128*1024**2, 'Недостаточно памяти')
@@ -358,10 +573,11 @@ try:
         check(str(new) in active(), 'Cannot verify new swap')
     check(tab.read_bytes() == data and os.path.samestat(st, old.lstat()), 'State changed')
     run('swapoff',old)
-    check(active() == ([str(new)] if size else []), 'Cannot verify swapoff')
+    check(set(active()) == others | ({str(new)} if size else set()), 'Cannot verify swapoff')
     os.replace(stage,tab)
     committed = True
     check(tab.read_bytes() == updated and os.path.samestat(st, old.lstat()), 'Verify fstab and swap')
+    run('systemctl','daemon-reload')
     old.unlink()
     print('SWAP обновлён.' if size else 'SWAP удалён.')
 finally:
@@ -377,7 +593,65 @@ finally:
 PY
 }
 
+# Even a partial set of drop-ins can override the standalone policy.
+external_updates() {
+  local file
+  for file in /etc/apt/apt.conf.d/99zz-vpm /etc/systemd/system/apt-daily{,-upgrade}.timer.d/90-vpm.conf; do
+    [[ ! -e "$file" && ! -L "$file" ]] || return 0
+  done
+  return 1
+}
+
+audit_external_updates() {
+  local status unit dropin
+  if status=$(python3 - 2>/dev/null <<'PY'
+import apt_pkg
+from pathlib import Path
+
+policy = Path('/etc/apt/apt.conf.d/99zz-vpm')
+if not policy.is_file() or policy.is_symlink():
+    raise SystemExit(1)
+apt_pkg.init()
+effective = apt_pkg.config
+requested = apt_pkg.Configuration()
+apt_pkg.read_config_file(requested, str(policy))
+install = 'APT::Periodic::Unattended-Upgrade'
+refresh = 'APT::Periodic::Update-Package-Lists'
+reboot = 'Unattended-Upgrade::Automatic-Reboot'
+for key in (install, refresh, reboot, reboot + '-Time', 'APT::Periodic::Enable'):
+    if requested.exists(key) and requested.find(key) != effective.find(key):
+        raise SystemExit(1)
+if not requested.exists(install):
+    raise SystemExit(1)
+if effective.find(install) == '0' and effective.find(reboot).lower() == 'false':
+    print('disabled')
+elif (effective.find('APT::Periodic::Enable') == '1' and
+      all(effective.find(key) not in ('', '0') for key in (install, refresh))):
+    print('enabled')
+else:
+    raise SystemExit(1)
+PY
+  ); then
+    for unit in apt-daily.timer apt-daily-upgrade.timer; do
+      dropin="/etc/systemd/system/$unit.d/90-vpm.conf"
+      if [[ "$status" == disabled ]]; then
+        [[ ! -e "$dropin" && ! -L "$dropin" ]] || status=unknown
+      elif [[ ! -s "$dropin" || -L "$dropin" ]] ||
+           ! systemctl is-active --quiet "$unit" || ! systemctl is-enabled --quiet "$unit"; then
+        status=unknown
+      fi
+    done
+    case "$status" in
+      disabled) summary_set updates info "external policy: automatic installation and reboot disabled"; return 0 ;;
+      enabled) summary_set updates info "external policy preserved; periodic installation enabled, timers active"; return 0 ;;
+    esac
+  fi
+  warn "External update settings unconfirmed; inspect apt-config dump and APT timers"
+  summary_set updates warn "external policy preserved; verify APT settings and timers"
+}
+
 refresh_nginx_policy() {
+  if external_updates; then return 0; fi
   local file=/etc/apt/apt.conf.d/91-proms-nginx tmp indexes uri stable=0
   [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
   if ! indexes=$(python3 - <<'PY'
@@ -439,6 +713,7 @@ backup_file() {
 
 
 configure_swap() {
+  local neighbour=${1:-}
   local active filesystem available configured temporary='' fstab_temporary='' reason='' owned_inode=''
   if [[ "$CONFIGURE_SWAP" -eq 0 ]]; then
     summary_set swap info "skipped by --noswap"
@@ -446,7 +721,10 @@ configure_swap() {
   fi
   if ! active=$(swapon --show=NAME --noheadings); then
     reason='skipped; could not inspect active swap'
-  elif [[ -n "$active" ]]; then
+  elif [[ "$CONFIGURE_SWAP" == 2 && -z "$active" ]]; then
+    summary_set swap info "creation skipped; check configured swap and units"
+    return 0
+  elif [[ "$active" != "$neighbour" ]]; then
     summary_set swap info "existing swap preserved"
     return 0
   elif [[ -e /swapfile.vps-tools || -L /swapfile.vps-tools || -e /swapfile || -L /swapfile ]]; then
@@ -457,6 +735,9 @@ configure_swap() {
     reason='skipped; could not read /etc/fstab'
   elif [[ -n "$configured" ]]; then
     reason='skipped; existing /swapfile fstab entry requires manual review'
+  elif [[ -z "$neighbour" ]] && swap_configured; then
+    summary_set swap info "configured swap preserved; check fstab and swap units"
+    return 0
   elif ! filesystem=$(findmnt -n -o FSTYPE -T /); then
     reason='skipped; could not determine filesystem'
   elif [[ "$filesystem" != ext4 && "$filesystem" != xfs ]]; then
@@ -1877,52 +2158,81 @@ EOF
 }
 
 configure_sysctl() {
-  log "Configure UDP buffers, TCP Fast Open, and BBR if available"
-
-  backup_file /etc/sysctl.d/99-proms-network.conf
-  cat > /etc/sysctl.d/99-proms-network.conf <<'EOF'
-# Managed by vps-bootstrap-ubuntu24.sh
-
-# UDP buffers for QUIC/Hysteria-like transports.
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-
-# 3 = client-side + server-side TCP Fast Open support at kernel level.
-net.ipv4.tcp_fastopen=3
-EOF
-
-  modprobe tcp_bbr 2>/dev/null || true
-
-  if sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-    cat >> /etc/sysctl.d/99-proms-network.conf <<'EOF'
-
-# TCP BBR for proxy workloads when supported by the kernel.
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-EOF
-    log "BBR is available; applying configuration"
-  else
-    warn "BBR is not available in this kernel; BBR tuning skipped"
-    summary_set network warn "BBR unavailable; applicable tuning completed"
+  local file=/etc/sysctl.d/99-proms-network.conf key current value line tmp detail='' state=info
+  local -a settings=()
+  if [[ -L "$file" || -e "$file" && ! -f "$file" ]] ||
+     { [[ -f "$file" ]] && ! awk '
+        NR==1 && $0!="# Managed by vps-bootstrap-ubuntu24.sh" {exit 1}
+        /^(#|$|net\.core\.[rw]mem_max=16777216$|net\.ipv4\.tcp_fastopen=3$|net\.core\.default_qdisc=fq$|net\.ipv4\.tcp_congestion_control=bbr$)/ {next}
+        {exit 1}' "$file"; }; then
+    warn "Custom network file preserved; review $file"
+    summary_set network warn "custom network file preserved"
+    return 0
   fi
-
-  if sysctl -p /etc/sysctl.d/99-proms-network.conf; then
-    if [[ $(sysctl -n net.core.rmem_max) != 16777216 ||
-          $(sysctl -n net.core.wmem_max) != 16777216 ||
-          $(sysctl -n net.ipv4.tcp_fastopen) != 3 ]] ||
-       { grep -q 'tcp_congestion_control=bbr' /etc/sysctl.d/99-proms-network.conf &&
-         [[ $(sysctl -n net.ipv4.tcp_congestion_control) != bbr ||
-            $(sysctl -n net.core.default_qdisc) != fq ]]; }; then
-      fail_check "Network sysctl verification failed"
-      summary_set network fail "Network sysctl verification failed"
+  local policies
+  if ! policies=$(python3 - "$file" <<'PY'
+from pathlib import Path
+import fnmatch, sys
+for option in Path('/proc/cmdline').read_text().split():
+    if option.startswith('sysctl.'):
+        print(option[7:].split('=',1)[0].replace('/','.'))
+for directory in ('/etc/sysctl.d','/run/sysctl.d','/usr/local/lib/sysctl.d','/usr/lib/sysctl.d','/lib/sysctl.d','/etc'):
+    for path in Path(directory).glob('sysctl.conf' if directory == '/etc' else '*.conf'):
+        if str(path) == sys.argv[1] or not path.is_file():
+            continue
+        for line in path.read_text().splitlines():
+            pattern = line.split('=',1)[0].strip().lstrip('-').replace('/','.')
+            for key in ('net.core.rmem_max','net.core.wmem_max','net.ipv4.tcp_congestion_control'):
+                if fnmatch.fnmatchcase(key,pattern):
+                    print(key)
+PY
+  ); then
+    warn "Cannot inspect network policies; sysctl unchanged"
+    summary_set network warn "network policies unknown"
+    return 0
+  fi
+  for key in net.core.rmem_max net.core.wmem_max net.ipv4.tcp_congestion_control; do
+    if grep -Fxq "$key" <<< "$policies"; then
+      detail+=" ${key##*.} external"
+    elif ! current=$(sysctl -n "$key"); then
+      detail+=" ${key##*.} unknown"
+      state=warn
+    elif [[ "$key" == net.core.* ]]; then
+      if [[ "$current" =~ ^[0-9]+$ ]] && (( current <= 16777216 )); then
+        settings+=("$key=16777216")
+      else
+        detail+=" ${key##*.} preserved"
+      fi
+    elif [[ "$current" == cubic ]] || { [[ "$current" == bbr ]] && grep -Fxqs "$key=bbr" "$file"; }; then
+      modprobe tcp_bbr 2>/dev/null || true
+      if sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw bbr; then
+        settings+=("$key=bbr")
+      else
+        warn "BBR is not available in this kernel; BBR tuning skipped"
+        detail+=" BBR unavailable"
+        state=warn
+      fi
     else
-      pass_check "sysctl network tuning applied"
-      summary_set network ok "BBR + fq | TFO 3 | 16/16 MiB"
+      detail+=" congestion preserved"
     fi
-  else
-    fail_check "sysctl network tuning failed"
-    summary_set network fail "sysctl network tuning failed"
-  fi
+  done
+  backup_file "$file"
+  tmp=$(mktemp /etc/sysctl.d/.network.XXXXXX)
+  printf '%s\n' '# Managed by vps-bootstrap-ubuntu24.sh' "${settings[@]}" > "$tmp"
+  chmod 644 "$tmp"
+  mv -Tf "$tmp" "$file"
+  for line in "${settings[@]}"; do
+    key=${line%=*}
+    value=${line#*=}
+    if sysctl -q -w "$line" && [[ $(sysctl -n "$key") == "$value" ]]; then
+      detail+=" ${key##*.}=$value"
+    else
+      fail_check "Cannot apply $key"
+      detail+=" ${key##*.} failed"
+      state=fail
+    fi
+  done
+  summary_set network "$state" "${detail# } | TFO/qdisc runtime unchanged"
 }
 
 ensure_apt_units() {
@@ -2066,6 +2376,10 @@ EOF
 }
 
 configure_unattended_upgrades() {
+  if external_updates; then
+    audit_external_updates
+    return 0
+  fi
   log "Configure unattended upgrades with automatic reboot at ${AUTO_REBOOT_TIME} ${TIMEZONE}"
 
   if ! ensure_apt_units; then
@@ -2316,9 +2630,9 @@ cancel_ufw_guard() {
 ufw_ssh_rules_ok() {
   # Read actual rule files before activation, kernel rules afterwards. Require
   # unconditional TCP ACCEPT before any possibly conflicting user rule.
-  python3 - "$1" "${2:-ufw}" "${DETECTED_SSH_PORTS[@]}" <<'PY'
+  python3 - "$1" "${2:-ufw}" "${3:-strict}" "${DETECTED_SSH_PORTS[@]}" <<'PY'
 import pathlib, shlex, sys
-needed = set(sys.argv[3:])
+needed = set(sys.argv[4:])
 remaining = set(needed)
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     if not line.startswith('-A ' + sys.argv[2] + '-user-input '):
@@ -2335,6 +2649,9 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
             if not remaining:
                 break
             continue
+    # Only the live audit may skip harmless grants. Pre-activation stays strict.
+    if sys.argv[3] == 'audit' and f[-2:] == ['-j','ACCEPT']:
+        continue
     if remaining:
         raise ValueError('Existing user rule may precede SSH allows; firewall not safe to activate')
 if remaining:
@@ -2347,20 +2664,25 @@ verify_ufw() {
   grep -Eq '^IPV6=yes$' /etc/default/ufw || return 1
   status="$(ufw status verbose)" || return 1
   grep -qx 'Status: active' <<< "$status" || return 1
-  grep -q '^Default: deny (incoming), allow (outgoing),' <<< "$status" || return 1
+  if ! grep -q '^Default: deny (incoming), allow (outgoing),' <<< "$status"; then
+    [[ ${1:-} == audit ]] || return 1
+    UFW_CUSTOM_DEFAULTS=1
+  fi
   [[ "$(systemctl is-enabled ufw.service)" == enabled ]] || return 1
   grep -Eq '^ENABLED=yes$' /etc/ufw/ufw.conf || return 1
   iptables-save -t filter > "$STATE_DIR/ufw-live4" || return 1
   ip6tables-save -t filter > "$STATE_DIR/ufw-live6" || return 1
-  ufw_ssh_rules_ok "$STATE_DIR/ufw-live4" || return 1
-  ufw_ssh_rules_ok "$STATE_DIR/ufw-live6" ufw6 || return 1
+  ufw_ssh_rules_ok "$STATE_DIR/ufw-live4" ufw "${1:-strict}" || return 1
+  ufw_ssh_rules_ok "$STATE_DIR/ufw-live6" ufw6 "${1:-strict}" || return 1
   # Verify the default policies in the kernel as well as in UFW's report.
   local file prefix
   for file in "$STATE_DIR/ufw-live4" "$STATE_DIR/ufw-live6"; do
     prefix=ufw
     [[ "$file" != "$STATE_DIR/ufw-live6" ]] || prefix=ufw6
-    grep -q '^:INPUT DROP ' "$file" || return 1
-    grep -q '^:OUTPUT ACCEPT ' "$file" || return 1
+    if ! grep -q '^:INPUT DROP ' "$file" || ! grep -q '^:OUTPUT ACCEPT ' "$file"; then
+      [[ ${1:-} == audit ]] || return 1
+      UFW_CUSTOM_DEFAULTS=1
+    fi
     grep -q "^-A INPUT -j $prefix-before-input$" "$file" || return 1
     grep -q "^-A $prefix-before-input -j $prefix-user-input$" "$file" || return 1
     grep -q "^-A $prefix-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT$" "$file" || return 1
@@ -2369,7 +2691,7 @@ verify_ufw() {
 
 configure_ufw() {
   log "Configure UFW only if it is currently inactive"
-  local status port file forwarding
+  local status port file forwarding UFW_CUSTOM_DEFAULTS=0
   if ! status="$(ufw status)"; then
     fail_check "Cannot determine UFW state; firewall not changed"
     summary_set ufw fail "Cannot determine UFW state"
@@ -2377,7 +2699,12 @@ configure_ufw() {
   fi
   if grep -qx 'Status: active' <<< "$status"; then
     # Read-only audit: never rewrite an administrator's active firewall.
-    if detect_ssh_ports && verify_ufw; then
+    if detect_ssh_ports && verify_ufw audit; then
+      if (( UFW_CUSTOM_DEFAULTS )); then
+        warn "Active UFW has custom defaults; review incoming/outgoing policies"
+        summary_set ufw warn "SSH allows verified; custom defaults preserved"
+        return 0
+      fi
       pass_check "Existing UFW verified: boot enabled, deny incoming/allow outgoing, IPv4/IPv6 SSH allows; rules unchanged"
       summary_set ufw ok "active; existing rules preserved"
     else
@@ -2389,6 +2716,12 @@ configure_ufw() {
   if ! grep -qx 'Status: inactive' <<< "$status"; then
     fail_check "Unknown UFW state; firewall not changed"
     summary_set ufw fail "Unknown UFW state"
+    return 0
+  fi
+  # A disabled UFW has no reliable record of who disabled it.
+  if [[ -x /usr/local/bin/vpm ]]; then
+    warn "UFW inactive on managed system; confirm intent before enabling manually"
+    summary_set ufw warn "inactive; VPM detected, owner intent unknown, rules preserved"
     return 0
   fi
   if ! detect_ssh_ports; then
@@ -2778,9 +3111,8 @@ final_report() {
   echo "Update services:"
   systemctl is-enabled unattended-upgrades 2>/dev/null | sed 's/^/  unattended-upgrades enabled: /' || true
   systemctl is-active unattended-upgrades 2>/dev/null | sed 's/^/  unattended-upgrades active: /' || true
-  echo "  automatic reboot time: ${AUTO_REBOOT_TIME} (${TIMEZONE})"
   echo "Effective APT settings and origins (templates are expanded by unattended-upgrades):"
-  apt-config dump | awk '/^(APT::Periodic::|Unattended-Upgrade::(Allowed-Origins|Automatic-Reboot))/ {print "  " $0}' || true
+  apt-config dump | awk '/^(APT::Periodic::|Unattended-Upgrade::(Allowed-Origins|Origins-Pattern|Automatic-Reboot))/ {print "  " $0}' || true
   systemctl list-timers apt-daily.timer apt-daily-upgrade.timer --all --no-pager || true
 
   echo
@@ -2884,10 +3216,11 @@ main() {
   STATE_DIR="$(mktemp -d /run/vps-bootstrap-proms.XXXXXX)"
   chmod 700 "$STATE_DIR"
   begin_stage "Ubuntu archives"
+  # Replace any old APT hook target before the first index refresh.
+  install_vps_tools
   configure_ubuntu_archives
   begin_stage "SSH key provisioning"
   provision_proms_ssh_keys
-  install_vps_tools
   begin_stage "Legacy backup migration and SSH key check"
   migrate_legacy_backups
   check_root_authorized_keys
@@ -2927,7 +3260,9 @@ main() {
   begin_stage "Journald"
   configure_journald
   refresh_nginx_policy
-  if [[ -f /etc/apt/apt.conf.d/91-proms-nginx ]]; then
+  if external_updates; then
+    summary_set nginx info "external APT policy preserved"
+  elif [[ -f /etc/apt/apt.conf.d/91-proms-nginx ]]; then
     summary_set nginx ok "Stable"
   else
     summary_set nginx info "Ожидание репозитория Stable или конфликт веток"

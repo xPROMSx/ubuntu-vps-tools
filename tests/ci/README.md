@@ -29,7 +29,9 @@ AuthorizedKeysCommand returns its public key, so production managed authorized_k
 remains untouched by test keys. This is intentionally an additional test authority:
 the expected audit warning is explicitly classified, not treated as a clean audit.
 SSH uses the guest's private key through QEMU's host-forwarded port, including
-bootstrap invocation itself. Private keys and full bootstrap logs remain inside
+bootstrap invocation itself. Client keepalives let connection tracking see the
+outbound side when UFW starts mid-session. No firewall exception is added.
+Private keys and full bootstrap logs remain inside
 the disposable disk and are never artifacts. Only assertion/state diagnostics
 are uploaded; the failure reporter does not dump journal, tokens or key bodies.
 
@@ -115,6 +117,7 @@ wait/timeout/signals, recovery summaries and TTY/NO_COLOR behavior offline.
 Limits: these VMs exercise ext4, QEMU NAT, the supplied kernel and no Pro subscription;
 they do not prove provider-specific networking or an interactive FIDO login.
 They do verify both required FIDO public identities remain accepted by OpenSSH.
+Guests compare TFO and qdisc with the initial kernel values and check buffer floors.
 Real swap checks require a 1 GiB active root:root 0600 file, one fstab entry and
 the same inode on rerun/reboot. XFS and negative creation paths use isolated
 simulations; these are not presented as real XFS activation tests.

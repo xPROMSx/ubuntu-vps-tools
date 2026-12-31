@@ -10,7 +10,10 @@ fail() { echo "FAIL: $*"; exit 1; }
 trap 'echo "FAIL: guest assertion at line $LINENO"' ERR
 ssh_test() {
   local rc
-  if ssh -i /root/ci-login -o IdentitiesOnly=yes -o BatchMode=yes \
+  # This client is also inside UFW. Send traffic after conntrack starts
+  # so the forwarded reply can reach the existing client socket.
+  if ssh -o ServerAliveInterval=2 -o ServerAliveCountMax=90 \
+    -i /root/ci-login -o IdentitiesOnly=yes -o BatchMode=yes \
     -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p "$port" \
     root@10.0.2.2 "$@" 2>/root/ci-ssh-error; then
     return 0
@@ -146,12 +149,14 @@ verify() {
   resolvectl flush-caches
   resolvectl query --cache=no ubuntu.com >/dev/null
   resolvectl query --cache=no cloudflare.com >/dev/null
-  [[ $(sysctl -n net.ipv4.tcp_fastopen) == 3 ]]
-  [[ $(sysctl -n net.core.rmem_max) == 16777216 ]]
-  [[ $(sysctl -n net.core.wmem_max) == 16777216 ]]
+  sysctl -n net.ipv4.tcp_fastopen net.core.default_qdisc | cmp - /root/ci-network
+  if grep -Eq 'tcp_fastopen|default_qdisc' /etc/sysctl.d/99-proms-network.conf; then
+    fail 'unexpected TFO or qdisc policy'
+  fi
+  [[ $(sysctl -n net.core.rmem_max) -ge 16777216 ]]
+  [[ $(sysctl -n net.core.wmem_max) -ge 16777216 ]]
   if sysctl net.ipv4.tcp_available_congestion_control | grep -w bbr >/dev/null; then
     [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]]
-    [[ $(sysctl -n net.core.default_qdisc) == fq ]]
   fi
   if ip -6 route show default | grep '^unreachable default.*metric 1' >/dev/null; then
     fail 'bootstrap IPv6 guard retained'
@@ -291,6 +296,7 @@ case "$stage" in
       # The real initial installation starts while a separate process holds the lock.
       hold_lists_lock 45
     fi
+    sysctl -n net.ipv4.tcp_fastopen net.core.default_qdisc > /root/ci-network
     bootstrap initial
     if (( lock_test )); then
       release_lists_lock

@@ -110,7 +110,8 @@ existing transactions and preserve recovery data for incomplete rollback.
   ones. Fatal dpkg-query or mark failures fail the check and skip removal. The
   default skip is informational. Always keep independent `apt-get clean` and
   preserve periodic autoclean.
-- Preserve unattended update/security/ESM origins, persistent 02:40/02:50
+- Preserve external VPM update policies and inactive managed UFW. Guard APT hooks before the first refresh.
+- Preserve standalone unattended update/security/ESM origins, persistent 02:40/02:50
   Europe/Moscow timers without randomized delay, and the 03:13 unattended reboot
   time, independent of the installer's `--reboot`. The default timezone is
   Europe/Moscow. Capture all five APT units,
@@ -119,8 +120,7 @@ existing transactions and preserve recovery data for incomplete rollback.
   running APT workers, and retain recovery files if restoration fails.
 - Keep the managed global systemd-resolved DoT drop-in, uncached verification
   and more-specific link/VPN routes. Restore original resolver files/symlinks on
-  validation failure. `--skip-dns` preserves the existing resolver setup. Keep TCP
-  Fast Open/UDP buffers and conditional BBR/fq. Clean only the bootstrap-owned
+  validation failure. `--skip-dns` preserves the existing resolver setup. Respect TFO and qdisc, larger buffers and explicit sysctl policies. Use BBR from default CUBIC when available. Clean only the bootstrap-owned
   temporary IPv6 fallback on EXIT and leave administrator routes intact.
 - Audit active UFW without rewriting rules and retain validation failures. For
   inactive activation require safe rule files, conservative live SSH discovery,
@@ -135,8 +135,8 @@ existing transactions and preserve recovery data for incomplete rollback.
   2 GiB free qualifies for a 1 to 3 GiB (half-GiB steps, default 1 GiB) root:root 0600 `/swapfile`. Allocate before
   publishing without overwrite, unlink its temporary hard link before activation,
   and track device/inode for cleanup. Back up fstab and append one entry atomically.
-  Warn and retain active swap if persistence fails. Only explicit management can swapoff a validated standard file, alternating /swapfile and /swapfile.vps-tools on resize. Confirm deletion. Avoid swappiness
-  changes. `--noswap` leaves swap and fstab untouched.
+  Warn and retain active swap if persistence fails. Only explicit management can disable a verified fstab partition or replace a confirmed standard file, alternating /swapfile and /swapfile.vps-tools on resize. Confirm deletion. Avoid swappiness
+  changes. Keep partition UUID and original fstab options for reversal. `--noswap` leaves swap and fstab untouched.
 - Manage journald via `90-proms-limits.conf` with `SystemMaxUse=128M` and
   `SystemKeepFree=1G`. Preserve administrator limits and storage mode, restart only
   on managed changes and avoid vacuuming. The summary reports APT cache cleanup,
