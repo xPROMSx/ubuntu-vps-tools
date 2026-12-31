@@ -265,8 +265,12 @@ manage_swap() {
     target='' neighbour='' foreign=0
     if [[ -n "$device" ]]; then
       lsblk -dn -o NAME,TYPE,SIZE "$device" || return 1
-      printf '  Раздел %s, автоподключение fstab: %s\n' "$device" "$mode"
-      [[ "$mode" != on ]] || neighbour=$device
+      [[ "$mode" == off ]] || neighbour=$device
+      case "$mode" in
+        auto) printf '  Система может включить этот раздел при загрузке по GPT. Постоянное отключение недоступно.\n' ;;
+        on) printf '  Автоподключение через fstab включено.\n' ;;
+        off) printf '  Автоподключение отключено.\n' ;;
+      esac
     fi
     while IFS= read -r name; do
       case "$name" in
@@ -294,7 +298,7 @@ manage_swap() {
     case "$choice" in
       0) return 0 ;;
       7)
-        [[ -n "$device" ]] || continue
+        [[ -n "$device" && "$mode" != auto ]] || continue
         printf '  Изменить состояние %s? Введите ДА: ' "$device"
         IFS= read -r confirm || return 0
         [[ "$confirm" == ДА ]] || continue
@@ -358,7 +362,27 @@ def identity(uuid):
             require(not re.search(r'^\s*RESUME=(?!none\s*$)',path.read_text(),re.M))
     return device
 
-def units():
+def auto_discovery(device):
+    # An fstab entry suppresses GPT discovery until the last swap entry is removed.
+    if run('lsblk', '-dnro', 'PARTTYPE', device).lower() != '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f':
+        return False
+    mask = Path('/etc/systemd/system-generators/systemd-gpt-auto-generator')
+    if mask.is_symlink() and os.readlink(mask) == '/dev/null':
+        return False
+    flags = run('lsblk', '-dnro', 'PARTFLAGS', device)
+    if flags and int(flags, 0) & (1 << 63):
+        return False
+    options = {}
+    for arg in Path('/proc/cmdline').read_text().split():
+        key, _, value = arg.partition('=')
+        options[key.replace('-', '_')] = value.lower()
+    if any(options.get(key) in ('no', 'false', '0', 'off') for key in ('systemd.gpt_auto', 'systemd.swap')):
+        return False
+    root = run('findmnt', '-nro', 'SOURCE', '/')
+    parent = run('lsblk', '-dnro', 'PKNAME', device)
+    return parent in run('lsblk', '-snro', 'KNAME', root).splitlines()
+
+def units(*, automatic=False):
     result = []
     # systemctl returns 1 for an empty type filter. Include services as a control.
     for row in run('systemctl','list-unit-files','--type=swap,service','--no-legend','--no-pager','--full').splitlines():
@@ -369,7 +393,11 @@ def units():
         if name in files or name in other_files:
             continue
         require(status == 'generated' and dev and os.path.realpath(name) == dev)
-        require(run('systemctl','show',unit,'-p','SourcePath','--value') == '/etc/fstab')
+        if automatic:
+            fragment = run('systemctl','show',unit,'-p','FragmentPath','--value')
+            require(fragment == '/run/systemd/generator.late/' + unit)
+        else:
+            require(run('systemctl','show',unit,'-p','SourcePath','--value') == '/etc/fstab')
         require(not run('systemctl','show',unit,'-p','DropInPaths','--value'))
         result.append(unit)
     return len(result)
@@ -429,7 +457,16 @@ for line in data.splitlines(keepends=True):
             continue
         rows.append(line)
 if not rows:
-    require(not (set(active)-files) and units() == 0)
+    partitions = set(active) - files - other_files
+    if partitions:
+        require(len(partitions) == 1 and len(sys.argv) == 1)
+        dev = partitions.pop()
+        require(Path(dev).is_block_device() and auto_discovery(dev))
+        uuid = run('blkid','-s','UUID','-o','value',dev)
+        require(identity(uuid) == dev and units(automatic=True) == 1)
+        print(dev, uuid, 'auto')
+    else:
+        require(units() == 0)
     sys.exit(0)
 require(len(rows) == 1)
 row = rows[0]
@@ -461,20 +498,13 @@ for item in opts.split(','):
         require(item in ('defaults','sw','discard','nofail'))
 require(set(active) <= files | other_files | {dev})
 verify(on)
+mode = 'on' if on else 'off'
+if on and auto_discovery(dev):
+    mode = 'auto'
 if len(sys.argv) == 1:
-    print(dev,uuid,'on' if on else 'off')
+    print(dev, uuid, mode)
     sys.exit(0)
-require(sys.argv[1:] == [dev,uuid,'on' if on else 'off'])
-
-# Removing the last swap entry can expose a root-disk GPT swap partition
-# to automatic discovery. Its generated unit name can change on every boot.
-if on and run('lsblk', '-dnro', 'PARTTYPE', dev).lower() == '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f':
-    root = run('findmnt', '-nro', 'SOURCE', '/')
-    parent = run('lsblk', '-dnro', 'PKNAME', dev)
-    if parent in run('lsblk', '-snro', 'KNAME', root).splitlines():
-        mask = Path('/etc/systemd/system-generators/systemd-gpt-auto-generator')
-        require(mask.is_symlink() and os.readlink(mask) == '/dev/null',
-                'GPT может заново включить раздел. Автообнаружение требует ручной проверки.')
+require(mode != 'auto' and sys.argv[1:] == [dev, uuid, mode])
 changed = data.replace(row,marker + uuid.encode() + b' ' + row if on else original,1)
 require(data.count(row) == 1)
 signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT, signal.SIGHUP, signal.SIGTERM})

@@ -1567,3 +1567,30 @@ with tempfile.TemporaryDirectory() as directory:
             assert 'Недостаточно памяти' in str(exc) and available == 1024
         assert calls == ([] if available == 1024 else [('swapoff', 'device')])
     print('PASS: isolated partition memory reserve and device-only swapoff')
+
+# Discovery on the root disk can reactivate a partition after swapoff.
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    mask = root / 'generator'
+    cmdline = root / 'cmdline'
+    cmdline.write_text('')
+    probe = source[source.index('def auto_discovery('):source.index('def units(')]
+    probe = probe.replace('/etc/systemd/system-generators/systemd-gpt-auto-generator', str(mask))
+    probe = probe.replace('/proc/cmdline', str(cmdline))
+    values = {'PARTTYPE': '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f', 'PARTFLAGS': '',
+              'PKNAME': 'disk', 'KNAME': 'root\ndisk', 'SOURCE': '/dev/root'}
+    env = dict(Path=pathlib.Path, os=os, run=lambda *args: values[args[2]])
+    exec(probe, env)
+    discover = env['auto_discovery']
+    assert discover('/dev/partition')
+    mask.symlink_to('/dev/null')
+    assert not discover('/dev/partition')
+    mask.unlink()
+    cmdline.write_text('systemd.gpt_auto=no')
+    assert not discover('/dev/partition')
+    cmdline.write_text('')
+    values['PARTFLAGS'] = '0x8000000000000000'
+    assert not discover('/dev/partition')
+    values.update(PARTFLAGS='', PKNAME='other')
+    assert not discover('/dev/partition')
+    print('PASS: GPT discovery, generator mask, disabled discovery and separate disk')
