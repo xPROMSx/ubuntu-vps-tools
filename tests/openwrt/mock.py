@@ -96,6 +96,16 @@ elif command == 'jsonfilter':
         sys.exit(1)
     value = data[key]
     print(str(value).lower() if isinstance(value, bool) else value)
+elif command == 'sysupgrade':
+    assert args == ['-l'], args
+    if state.get('list_failure'):
+        sys.exit(1)
+    rule = root / 'lib/upgrade/keep.d/pw2-manager'
+    for entry in rule.read_text().splitlines():
+        p = Path(entry)
+        assert p.is_relative_to(root)
+        if p.is_file() and not (state.get('omit_keep') and p == rule):
+            print(p)
 elif command == 'wget':
     if '--help' in args:
         print('--tries')
@@ -104,7 +114,18 @@ elif command == 'wget':
         if state.get('network_failure') or (state.get('direct_failure') and not via_proxy):
             sys.exit(1)
         dest = Path(args[args.index('-O') + 1])
-        if 'api.github.com' in args[-1]:
+        if 'raw.githubusercontent.com/' in args[-1]:
+            data = (root / 'candidate').read_bytes()
+            if args[-1].endswith('/pw2.sha256'):
+                digest = hashlib.sha256(data).hexdigest()
+                dest.write_text(state.get('manager_hash', digest) + '\n')
+            else:
+                assert args[-1].endswith('/passwall2-apk-repo.sh')
+                if state.get('download_failure'):
+                    dest.write_bytes(data[:8])
+                    sys.exit(1)
+                dest.write_bytes(data)
+        elif 'api.github.com' in args[-1]:
             if state.get('api_failure'):
                 sys.exit(1)
             payload = b'github apk fixture\n'

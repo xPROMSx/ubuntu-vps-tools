@@ -698,6 +698,9 @@ cleanup() {
     local rc=$? svc enabled running
     trap - EXIT
     trap '' HUP INT TERM
+    if [ "$PW2_NEW_BIN" = 1 ]; then rm -f "$PW2_BIN"; fi
+    if [ "$PW2_NEW_KEEP" = 1 ]; then rm -f "$PW2_KEEP"; fi
+    if [ -n "$PW2_TEMP" ]; then rm -f "$PW2_TEMP"; fi
     if [ "$MAINTENANCE" = 1 ]; then
         if [ "$RESTORED" = 0 ]; then
             if restore_configs; then RESTORED=1
@@ -928,15 +931,127 @@ update_passwall() {
     apply
 }
 
+# This command installs the manager only. PassWall2 and its feeds are separate.
+PW2_BUILD=1
+PW2_BIN=/usr/bin/pw2
+PW2_KEEP=/lib/upgrade/keep.d/pw2-manager
+PW2_URL=https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt
+PW2_NEW_BIN=0
+PW2_NEW_KEEP=0
+PW2_TEMP=''
+
+manager_build() {
+    local build
+    [ "$(head -n 1 "$1")" = '#!/bin/sh' ] || return 1
+    grep -Fxq '# This command installs the manager only. PassWall2 and its feeds are separate.' "$1" || return 1
+    build=$(sed -n 's/^PW2_BUILD=//p' "$1")
+    case "$build" in ''|0*|*[!0-9]*|??????????*) return 1;; esac
+    printf '%s\n' "$build"
+}
+manager_files() {
+    local path
+    for path in "$PW2_BIN" "$PW2_BIN.prev" "$PW2_KEEP"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+            block "Небезопасный путь: $path"
+        fi
+    done
+    if [ -f "$PW2_KEEP" ] && ! cmp -s "$WORK/keep" "$PW2_KEEP"; then
+        block "Существующее правило $PW2_KEEP отличается. Файл сохранён."
+    fi
+}
+manager_backup_list() {
+    local path
+    sysupgrade -l > "$WORK/list" || fail 'Не удалось получить список резервной копии OpenWrt.'
+    for path in "$PW2_BIN" "$PW2_KEEP"; do
+        grep -Fxq "$path" "$WORK/list" || fail "В списке резервной копии отсутствует $path"
+    done
+}
+manage_self() {
+    local current='' old='' next expected answer file
+    WORK=$(mktemp -d /usr/bin/.pw2.XXXXXX)
+    printf '%s\n' "$PW2_BIN" "$PW2_KEEP" > "$WORK/keep"
+    manager_files
+    if [ -f "$PW2_BIN" ]; then
+        current=$(manager_build "$PW2_BIN") || block "Файл $PW2_BIN не принадлежит менеджеру."
+        old=$(sha "$PW2_BIN")
+        [ -n "$old" ] || block 'Не удалось проверить локальный файл.'
+    fi
+    if [ "$1" = self-update ]; then
+        [ -n "$current" ] || block 'Сначала установите команду pw2.'
+        fetch "$WORK/hash" "$PW2_URL/pw2.sha256" || fail 'Не удалось получить SHA-256 менеджера.'
+        expected=$(cat "$WORK/hash")
+        case "$expected" in *[!a-f0-9]*) block 'Неверный формат SHA-256.';; esac
+        [ "${#expected}" = 64 ] || block 'Неверная длина SHA-256.'
+        if [ "$old" = "$expected" ]; then
+            cp "$PW2_BIN" "$WORK/new"
+        else
+            fetch "$WORK/new" "$PW2_URL/passwall2-apk-repo.sh" || fail 'Не удалось скачать менеджер.'
+        fi
+    else
+        file=$0
+        [ -f "$file" ] || block 'Запустите setup из сохранённого файла.'
+        expected=$(sha "$file")
+        [ -n "$expected" ] || block 'Не удалось проверить исходный файл.'
+        cp "$file" "$WORK/new"
+    fi
+    [ "$(sha "$WORK/new")" = "$expected" ] || block 'SHA-256 не совпадает. Повторите позже.'
+    next=$(manager_build "$WORK/new") || block 'Файл не распознан как менеджер pw2.'
+    busybox ash -n "$WORK/new" || block 'Ошибка синтаксиса менеджера.'
+    chmod 0700 "$WORK/new"
+    if [ -n "$current" ] && [ "$old" != "$expected" ]; then
+        [ "$next" -gt "$current" ] || block 'Замена той же сборки или понижение версии запрещены.'
+        printf 'Менеджер pw2: %s → %s. Пакеты и службы останутся без изменений.\n' "$current" "$next"
+        printf 'Обновить менеджер? [y/N]: '
+        read -r answer || return 0
+        case "$answer" in y|Y|yes|YES) ;; *) info 'Отменено.'; return 0;; esac
+    fi
+    manager_files
+    if [ -n "$current" ]; then
+        [ "$(sha "$PW2_BIN")" = "$old" ] || block 'Локальный менеджер изменился.'
+    else
+        [ ! -e "$PW2_BIN" ] || block 'Путь pw2 уже занят.'
+    fi
+    if [ ! -f "$PW2_KEEP" ]; then
+        mkdir -p /lib/upgrade/keep.d
+        PW2_TEMP=$(mktemp /lib/upgrade/keep.d/.pw2.XXXXXX)
+        cp "$WORK/keep" "$PW2_TEMP"
+        PW2_NEW_KEEP=1
+        mv "$PW2_TEMP" "$PW2_KEEP"
+        PW2_TEMP=''
+    fi
+    if [ -z "$current" ]; then
+        PW2_NEW_BIN=1
+        mv "$WORK/new" "$PW2_BIN"
+    fi
+    # Check both persistent paths before replacing a working command.
+    manager_backup_list
+    if [ -n "$current" ] && [ "$old" != "$expected" ]; then
+        manager_files
+        cp "$PW2_BIN" "$WORK/previous"
+        [ "$(sha "$WORK/previous")" = "$old" ] || block 'Локальный менеджер изменился.'
+        chmod 0600 "$WORK/previous"
+        mv -f "$WORK/previous" "$PW2_BIN.prev"
+        mv -f "$WORK/new" "$PW2_BIN"
+        info "Прошлая версия: $PW2_BIN.prev"
+    elif [ -n "$current" ]; then
+        chmod 0700 "$PW2_BIN"
+        info 'Эта версия менеджера уже установлена.'
+    fi
+    PW2_NEW_BIN=0
+    PW2_NEW_KEEP=0
+    info "Готово. Команда pw2, сборка $next. Оба файла есть в списке sysupgrade."
+}
+
 main() {
     local command="${1:-}" answer
     [ "$#" = 0 ] || shift
     case "$command" in
         help|-h|--help)
-            info 'OpenWrt 25.12.x / APK 3: install, update, check, status, help.'
+            info 'OpenWrt 25.12.x / APK 3: install, update, check, status, setup, self-update, help.'
+            info 'setup устанавливает команду pw2. self-update обновляет только менеджер.'
             info 'Без аргументов в терминале открывается меню.'
             return;;
-        check|status|install|update) ;;
+        check|status|install|update|setup|self-update) ;;
         *) fail 'Неизвестная команда; используйте help.';;
     esac
     [ "$#" = 0 ] || fail 'Неизвестные аргументы; используйте help.'
@@ -945,7 +1060,10 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     require_system
-    local_status
+    case "$command" in
+        setup|self-update) ;;
+        *) local_status;;
+    esac
     case "$command" in
         status) local_report status; return;;
         check)
@@ -956,6 +1074,9 @@ main() {
     mkdir /tmp/passwall2-apk-manager.lock 2>/dev/null || fail 'Another manager is running, or a stale manager lock needs review.'
     LOCKED=1
     MODE=$command
+    case "$command" in
+        setup|self-update) manage_self "$command"; return;;
+    esac
     if [ "$command" = update ]; then
         WORK=$(mktemp -d /tmp/passwall2-apk.XXXXXX)
         update_passwall
@@ -993,17 +1114,25 @@ menu() {
         printf '                      %sPASSWALL2 MANAGER%s%s\n' "$bold" "$reset" "$cyan"
         printf '============================================================%s\n\n' "$reset"
         printf '  ВЫБЕРИТЕ ДЕЙСТВИЕ\n\n------------------------------------------------------------\n\n'
-        printf '  1. Установка\n  2. Обновление\n  3. Проверка обновлений\n\n  4. Выход\n\n'
+        printf '  1. Установка PassWall2\n  2. Обновление PassWall2\n  3. Проверка обновлений PassWall2\n\n'
+        printf '  4. Обновление менеджера pw2 (сборка %s)\n  5. Выход\n\n' "$PW2_BUILD"
         printf '%s\n' '------------------------------------------------------------'
-        printf '  Выбор [1-4]: '
+        printf '  Выбор [1-5]: '
         read -r choice || return 0
         case "$choice" in
-            1) action=install;; 2) action=update;; 3) action=check;; 4) return 0;;
+            1) action=install;; 2) action=update;; 3) action=check;; 4) action=self-update;; 5) return 0;;
             *) info 'Некорректный выбор.'; continue;;
         esac
-        if sh "$0" "$action"; then info 'Операция завершена.'; else info 'Операция завершилась с ошибкой.'; fi
+        if sh "$0" "$action"; then
+            info 'Операция завершена.'
+        else
+            info 'Операция завершилась с ошибкой.'
+        fi
         printf '\n  Нажмите Enter для возврата в меню...'
         read -r choice || return 0
+        if [ "$action" = self-update ] && [ "$0" = "$PW2_BIN" ]; then
+            exec sh "$PW2_BIN"
+        fi
     done
 }
 

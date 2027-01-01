@@ -4,23 +4,55 @@ The standalone script supports OpenWrt 25.12.x, APK 3, BusyBox ash and
 firewall4. It is derived from version 4.0.3 of
 [xPROMSx/ShadowRocket-Rules/passwall2-apk-repo.sh](https://github.com/xPROMSx/ShadowRocket-Rules/blob/e690dfcaaee2bfc80e4ba1ab4643aba49aa899aa/passwall2-apk-repo.sh)
 and retains GPL-3.0-only; see [COPYING](COPYING). The original repository is
-read-only. Follow the [download instructions](../README.md#memo-for-the-owner)
-to verify a temporary download against the SHA-256 in the trusted owner memo,
-check ash syntax and keep the previous different script as
-`/root/passwall2-apk-repo.sh.prev` before replacement. The loader never runs
-the download. Update the memo pin and run the loader tests on every script
-change. The pin protects against mismatched downloads. Anyone who can change
-both the script and memo could also change this hash.
+read-only.
 
-Run `sh /root/passwall2-apk-repo.sh` in an SSH terminal for the menu. Select
-1 to install or restore missing components, 2 to update PassWall2, 3 to
-check updates, or 4 to exit. After an operation, cancellation or error press
-Enter to return to the menu. EOF exits. Without a terminal and without arguments
-nothing is installed. The direct commands are `install`, `update`, `check`,
-`status` and `help`; both changing operations require confirmation. No automatic
-yes option is provided. Releases are stable only.
+## Install the local command
 
-First run `sh /root/passwall2-apk-repo.sh check`, inspect the installed version,
+Use the [one-time owner command](../README.md#passwall2) over SSH as root.
+It checks the downloaded script against the SHA-256 in the command and checks
+ash syntax before running `setup`. Use a trusted copy of the instructions.
+If curl is unavailable, replace `curl -fsSL --max-time 60` with `wget -T 30`
+and `-o` with `-O`. Setup installs only the manager as `/usr/bin/pw2` (0700).
+An old copy in `/root/passwall2-apk-repo.sh` is left alone and can become stale.
+Use `pw2` for the offline menu. No login restart or shell profile changes
+are needed. A separate `/lib/upgrade/keep.d/pw2-manager` rule lists the
+executable and the rule itself. Setup checks both paths with `sysupgrade -l`.
+It will not replace conflicting files or change `/etc/sysupgrade.conf`.
+
+Keep settings enabled in ASU. After a normal upgrade, run `pw2` and choose 1
+if the package is missing. The rule preserves the manager only. It cannot
+restore packages, firmware or custom data that were absent from the backup.
+Keep the installation command offline for a reset or clean flash.
+
+| Menu | Command | Effect |
+| --- | --- | --- |
+| 1 | `pw2 install` | Install or repair PassWall2 from signed feeds |
+| 2 | `pw2 update` | Update the installed PassWall2 application |
+| 3 | `pw2 check` | Inspect local versions and the latest upstream release |
+| 4 | `pw2 self-update` | Update only the local manager |
+| 5 | | Exit |
+
+`pw2 status` and `pw2 help` work offline. Package changes and replacement
+of a different manager build require confirmation. EOF cancels a prompt.
+Running without a terminal or arguments installs nothing.
+
+### Manager updates
+
+Option 4 checks the SHA-256 in `openwrt/pw2.sha256` on main over HTTPS.
+The checksum and code have the same source. A mismatch stops the update,
+but this does not protect against compromise of the repository. A change
+must pass the ash syntax check and have a higher numeric `PW2_BUILD`.
+The manager stages the replacement on the same filesystem, checks backup
+coverage, keeps one previous copy at `/usr/bin/pw2.prev` (0600) and renames
+the new file into place. Run `sh /usr/bin/pw2.prev` to use the previous menu
+if needed. The previous version is not included by the keep rule. If GitHub
+serves inconsistent cached files, wait and try again. Never skip the checksum.
+When changing the script, increment `PW2_BUILD`, update the SHA-256 file
+and the pin in the owner command, and run the offline suite.
+
+## Checking PassWall2
+
+First run `pw2 check`, inspect the installed version,
 actual Xray path and latest release, and then use `update` to review its plan.
 Checking queries only GitHub Latest and local state, does not download APKs,
 refresh APK indexes, change packages or services, or contact SourceForge. If
