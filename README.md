@@ -41,86 +41,17 @@ Update SSH keys on the server:
 )
 ```
 
-Download or update the PassWall2 manager on the OpenWrt router.
-Use the current command from a trusted copy of this README. It checks the
-expected SHA-256 before replacing the script and keeps the previous different
-file as `/root/passwall2-apk-repo.sh.prev`. A mismatch stops the download.
-Review the revision before using a changed pin. The command does not install packages.
+### PassWall2
+
+Download or update the PassWall2 manager on OpenWrt 25.12.x. Run this once
+as root over SSH. It checks the SHA-256 and opens the menu without installing
+PassWall2. Use the current command from a trusted copy of this README.
 
 ```sh
-(
-  set -eu
-  umask 077
-  dest=/root/passwall2-apk-repo.sh
-  expected=c0d62cf9771af3fb7ee6a82a15ce5e017cd072387d0b8bb0441051b5af9080c1
-  url=https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt/passwall2-apk-repo.sh
-  tmp=$(mktemp -d /root/.pw2-download.XXXXXX)
-  trap 'rm -rf "$tmp"' EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  download_pw2() (
-    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
-    if [ "$1" = proxy ]; then
-      export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
-    fi
-    set -- -T 30 -O "$tmp/new" "$url"
-    if wget --help 2>&1 | grep -q -- '--tries'; then set -- -t 1 "$@"; fi
-    wget "$@"
-  )
-  if ! download_pw2 direct; then
-    [ -n "${PROXY:-}" ] || exit 1
-    download_pw2 proxy
-  fi
-  printf '%s  %s\n' "$expected" "$tmp/new" | sha256sum -c -
-  busybox ash -n "$tmp/new"
-  chmod 0600 "$tmp/new"
-  for path in "$dest" "$dest.prev"; do
-    [ ! -L "$path" ] || exit 1
-    [ ! -e "$path" ] || [ -f "$path" ] || exit 1
-  done
-  if [ -f "$dest" ]; then
-    if cmp -s "$dest" "$tmp/new"; then chmod 0600 "$dest"; exit 0; fi
-    cp "$dest" "$tmp/previous"
-    chmod 0600 "$tmp/previous"
-    mv -f "$tmp/previous" "$dest.prev"
-  fi
-  mv -f "$tmp/new" "$dest"
-)
+(f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; curl -fsSL --max-time 60 https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt/passwall2-apk-repo.sh -o "$f" && echo "eaa312143b0107aa68f4b15c91856a60833eb6e3970f04cebb7228475f75a66e  $f" | sha256sum -c - && busybox ash -n "$f" && sh "$f" setup) && pw2
 ```
 
-Open the PassWall2 menu on the OpenWrt router:
-
-```sh
-sh /root/passwall2-apk-repo.sh
-```
-
-Check available PassWall2 updates on the OpenWrt router:
-
-```sh
-sh /root/passwall2-apk-repo.sh check
-```
-
-Update PassWall2 on the OpenWrt router:
-
-```sh
-sh /root/passwall2-apk-repo.sh update
-```
-
-Install or restore PassWall2 on the OpenWrt router:
-
-```sh
-sh /root/passwall2-apk-repo.sh install
-```
-
-Show local PassWall2 status on the OpenWrt router:
-
-```sh
-sh /root/passwall2-apk-repo.sh status
-```
-
-Show PassWall2 help on the OpenWrt router:
-
-```sh
-sh /root/passwall2-apk-repo.sh help
-```
+Run `pw2` for the local menu. Choose **1** after ASU to reinstall PassWall2,
+**2** to update a working installation, **3** to check releases, **4** to
+update the manager itself, or **5** to exit. Keep settings enabled during ASU.
+See the [OpenWrt guide](openwrt/README.md) for backup, recovery and CLI options.

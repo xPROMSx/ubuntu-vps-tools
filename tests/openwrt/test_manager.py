@@ -16,6 +16,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = (REPO / 'openwrt/passwall2-apk-repo.sh').read_text()
+BUILD = int(re.search(r'^PW2_BUILD=(\d+)$', SOURCE, re.M)[1])
 MAIN = 'luci-app-passwall2'
 PW = '26.10.29-r1'
 XR = '26.10.21-r1'
@@ -52,13 +53,13 @@ class ManagerTests(unittest.TestCase):
         self.put('usr/bin/xray', '#!/bin/sh\necho "Xray 26.10.25 fixture"\n', True)
         self.put('usr/lib/lua/luci/passwall2/util_xray.lua', 'local xray_min_version = "26.7.11"\n')
         mock = REPO / 'tests/openwrt/mock.py'
-        for name in ['id', 'df', 'uci', 'apk', 'jsonfilter', 'wget', 'sleep', 'dnsmasq', 'nslookup']:
+        for name in ['id', 'df', 'uci', 'apk', 'jsonfilter', 'wget', 'sleep', 'dnsmasq', 'nslookup', 'sysupgrade']:
             (self.root / 'bin' / name).symlink_to(mock)
         for svc in self.state['services']:
             (self.root / 'etc/init.d' / svc).symlink_to(mock)
         self.put('proc/101/cmdline', f'{self.root}/tmp/etc/passwall2/fixture\0')
         # Translate literal absolute paths, leaving paths within $WORK and help intact.
-        prefixes = r'/(?:etc/|lib/|usr/bin/xray|usr/lib/|usr/share/|sbin/fw4|root/|tmp/|var/lock/|proc/|overlay)'
+        prefixes = r'/(?:etc/|lib/|usr/bin/|usr/lib/|usr/share/|sbin/fw4|root/|tmp/|var/lock/|proc/|overlay)'
         lines = []
         for line in SOURCE.splitlines(True):
             if not line.startswith('  sh /root/'):
@@ -70,7 +71,7 @@ class ManagerTests(unittest.TestCase):
         # Some BusyBox builds prefer their own applets over PATH executables.
         # Shell functions keep command doubles authoritative in both ash builds.
         doubles = '\n'.join(f'{name}() {{ "$PW_TEST_ROOT/bin/{name}" "$@"; }}'
-                            for name in ['id', 'df', 'uci', 'apk', 'jsonfilter', 'wget', 'sleep', 'dnsmasq', 'nslookup'])
+                            for name in ['id', 'df', 'uci', 'apk', 'jsonfilter', 'wget', 'sleep', 'dnsmasq', 'nslookup', 'sysupgrade'])
         doubles += '\ntimeout() { shift; "$@"; }'
         translated = ''.join(lines).replace('set -eu\n', 'set -eu\n' + doubles + '\n', 1)
         self.script.write_text(translated.replace(
@@ -113,36 +114,145 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.state.get('commits', 0), 0)
         self.assertFalse([c for c in self.calls if c[0] in self.state['services'] and c[1][0] not in ('enabled', 'running', '--version')])
 
-    def test_readme_loader_pin_rotation_and_failure(self):
+    def test_readme_loader_checks_pin_before_setup(self):
         memo = (REPO / 'README.md').read_text().split('Download or update the PassWall2 manager')[1]
         block = memo.split('```sh\n', 1)[1].split('```', 1)[0]
-        self.assertIn('expected=' + hashlib.sha256(SOURCE.encode()).hexdigest(), block)
-        block = block.replace('/root/', str(self.root / 'root') + '/')
-        self.assertNotIn('=/root/', block)
-        fixture = self.root / 'fixture'
-        dest = self.root / 'root/passwall2-apk-repo.sh'
-        prev = dest.with_name(dest.name + '.prev')
-        dest.write_text('old manager')
-        mock = """wget() {
-            if [ "$1" = --help ]; then echo --tries; return; fi
-            [ "$1" = -t ] && [ "$2" = 1 ] && [ "$5" = -O ] || return 1
-            if [ "$ROUTE" = proxy ] && [ -z "${https_proxy:-}" ]; then return 1; fi
-            cp "$FIXTURE" "$6"
-        }
+        digest = hashlib.sha256(SOURCE.encode()).hexdigest()
+        self.assertIn(digest, block)
+        self.assertEqual((REPO / 'openwrt/pw2.sha256').read_text(), digest + '\n')
+        # Never execute the unmodified router script. Assert the handoff and menu.
+        mock = """curl() { cp "$FIXTURE" "$6"; }
+        sh() { [ "$2" = setup ] && cmp -s "$1" "$FIXTURE" && touch "$TMPDIR/ok"; }
+        pw2() { test -f "$TMPDIR/ok"; }
         """
-        for route, content, success in [('direct', 'echo truncated', False), ('proxy', SOURCE, True),
-                                        ('direct', SOURCE, True), ('direct', 'echo different', False)]:
-            fixture.write_text(content)
+        fixture = self.root / 'download'
+        for data, ok in [('echo truncated', False), (SOURCE, True), ('echo bad', False)]:
+            (self.root / 'ok').unlink(missing_ok=True)
+            fixture.write_text(data)
             result = subprocess.run([BUSYBOX, 'ash', '-c', mock + block], capture_output=True, timeout=10,
-                                    env=dict(self.env, ROUTE=route, FIXTURE=str(fixture), PROXY='http://proxy.invalid'))
-            self.assertEqual(result.returncode == 0, success, result.stderr)
-            if prev.exists() or success:
-                self.assertEqual(prev.read_text(), 'old manager')
-                self.assertEqual(dest.read_text(), SOURCE)
-                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
-            else:
-                self.assertEqual(dest.read_text(), 'old manager')
-            self.assertFalse(list(dest.parent.glob('.pw2-download.*')))
+                                    env=dict(self.env, TMPDIR=str(self.root), FIXTURE=str(fixture)))
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            self.assertEqual((self.root / 'ok').exists(), ok)
+            self.assertFalse(list(self.root.glob('tmp.*')))
+
+    def setup_command(self):
+        self.assertEqual(self.run_manager('setup').returncode, 0, self.output)
+        dest = self.root / 'usr/bin/pw2'
+        self.assertEqual(dest.read_bytes(), self.script.read_bytes())
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
+        return dest
+
+    def candidate(self, revision=BUILD + 1):
+        data = self.script.read_text().replace(f'PW2_BUILD={BUILD}\n', f'PW2_BUILD={revision}\n')
+        self.put('candidate', data)
+        return data
+
+    def test_local_setup_is_repeatable_and_keep_rule_covers_itself(self):
+        self.put('etc/sysupgrade.conf', '# custom\n/etc/other\n')
+        self.put('root/passwall2-apk-repo.sh', 'legacy')
+        dest = self.setup_command()
+        self.setup_command()
+        keep = self.root / 'lib/upgrade/keep.d/pw2-manager'
+        self.assertEqual(keep.read_text().splitlines(), [str(dest), str(keep)])
+        self.assertEqual((self.root / 'etc/sysupgrade.conf').read_text(), '# custom\n/etc/other\n')
+        self.assertEqual((self.root / 'root/passwall2-apk-repo.sh').read_text(), 'legacy')
+        self.assertFalse(dest.with_name('pw2.prev').exists())
+        self.assertFalse(any(cmd in ('wget', 'uci') for cmd, _, _ in self.calls))
+        self.assert_no_mutation()
+        result = subprocess.run(['pw2', 'help'], env=dict(self.env, PATH=str(dest.parent) + ':' + self.env['PATH']),
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('self-update', result.stdout)
+
+    def test_setup_reverts_only_new_files_if_backup_check_fails(self):
+        for flag in ('list_failure', 'omit_keep'):
+            self.state[flag] = True
+            self.assertNotEqual(self.run_manager('setup').returncode, 0)
+            self.assertFalse((self.root / 'usr/bin/pw2').exists())
+            self.assertFalse((self.root / 'lib/upgrade/keep.d/pw2-manager').exists())
+            self.assertFalse(list((self.root / 'usr/bin').glob('.pw2.*')))
+            del self.state[flag]
+
+    def test_setup_refuses_collisions_links_and_active_operations(self):
+        for name in ('usr/bin/pw2', 'usr/bin/pw2.prev', 'lib/upgrade/keep.d/pw2-manager'):
+            self.put(name, 'someone else')
+            self.assertNotEqual(self.run_manager('setup').returncode, 0)
+            self.assertEqual((self.root / name).read_text(), 'someone else')
+            (self.root / name).unlink()
+        dest = self.root / 'usr/bin/pw2'
+        dest.symlink_to(self.root / 'missing')
+        self.assertNotEqual(self.run_manager('setup').returncode, 0)
+        self.assertTrue(dest.is_symlink())
+        dest.unlink()
+        (self.root / 'tmp/passwall2-apk-manager.lock').mkdir()
+        self.assertNotEqual(self.run_manager('setup').returncode, 0)
+        self.assertFalse(dest.exists())
+        self.assert_no_mutation()
+
+    def test_self_update_confirm_proxy_rotation_and_repeat(self):
+        dest = self.setup_command()
+        old = dest.read_text()
+        new = self.candidate()
+        self.env['PROXY'] = 'http://proxy.invalid'
+        self.state['direct_failure'] = True
+        self.assertEqual(self.run_manager('self-update', answer='n\n').returncode, 0, self.output)
+        self.assertEqual(dest.read_text(), old)
+        self.assertFalse((self.root / 'usr/bin/pw2.prev').exists())
+        self.assertEqual(self.run_manager('self-update').returncode, 0, self.output)
+        self.assertEqual(dest.read_text(), new)
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.run_manager('self-update').returncode, 0, self.output)
+        prev = self.root / 'usr/bin/pw2.prev'
+        self.assertEqual(prev.read_text(), old)
+        self.assertEqual(prev.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(any(cmd == 'apk' and args != ['--version'] for cmd, args, _ in self.calls))
+        self.assert_no_mutation()
+
+    def test_menu_upgrades_manager_only_then_reopens_new_version(self):
+        dest = self.setup_command()
+        self.candidate()
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen([str(dest)], stdin=slave, stdout=slave, stderr=slave, env=self.env)
+            os.close(slave)
+            os.write(master, b'4\ny\n\n5\n')
+            proc.wait(timeout=15)
+            output = b''
+            while True:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn(f'(сборка {BUILD})', output.decode())
+            self.assertIn(f'(сборка {BUILD + 1})', output.decode())
+            state = json.loads((self.root / 'state.json').read_text())
+            self.assertEqual(state.get('commits', 0), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
+    def test_self_update_failure_preserves_old_command(self):
+        dest = self.setup_command()
+        old = dest.read_bytes()
+        new = self.candidate()
+        for opts in [dict(network_failure=True), dict(download_failure=True), dict(omit_keep=True),
+                     dict(manager_hash='0' * 64), dict(manager_hash='invalid')]:
+            self.state.update(opts)
+            self.assertNotEqual(self.run_manager('self-update').returncode, 0, self.output)
+            self.assertEqual(dest.read_bytes(), old)
+            for key in opts:
+                del self.state[key]
+        for data in (new + '\nif\n', 'echo bad\n', self.script.read_text() + '\n'):
+            self.put('candidate', data)
+            self.assertNotEqual(self.run_manager('self-update').returncode, 0, self.output)
+            self.assertEqual(dest.read_bytes(), old)
+        self.assert_no_mutation()
 
     def test_noninteractive_no_arguments_is_safe(self):
         result = self.run_manager()
@@ -156,7 +266,7 @@ class ManagerTests(unittest.TestCase):
         try:
             proc = subprocess.Popen([BUSYBOX, 'ash', str(self.script)], stdin=slave, stdout=slave, stderr=slave, env=self.env)
             os.close(slave)
-            os.write(master, b'x\n4\n')
+            os.write(master, b'x\n5\n')
             proc.wait(timeout=10)
             output = b''
             while True:
@@ -169,7 +279,7 @@ class ManagerTests(unittest.TestCase):
                     break
             text = output.decode()
             self.assertEqual(proc.returncode, 0, text)
-            for label in ('PASSWALL2 MANAGER', '1. Установка', '2. Обновление', '3. Проверка обновлений', '4. Выход', 'Некорректный выбор'):
+            for label in ('PASSWALL2 MANAGER', '1. Установка', '2. Обновление', '3. Проверка обновлений', '4. Обновление менеджера', '5. Выход', 'Некорректный выбор'):
                 self.assertIn(label, text)
             self.assertFalse((self.root / 'calls.jsonl').exists())
         finally:
@@ -183,7 +293,7 @@ class ManagerTests(unittest.TestCase):
         try:
             proc = subprocess.Popen([BUSYBOX, 'ash', str(self.script)], stdin=slave, stdout=slave, stderr=slave, env=self.env)
             os.close(slave)
-            os.write(master, b'3\n\n4\n')
+            os.write(master, b'3\n\n5\n')
             proc.wait(timeout=15)
             output = b''
             while True:
