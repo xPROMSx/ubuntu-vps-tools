@@ -381,7 +381,9 @@ check_idle() {
 }
 check_paths() {
     local path
-    [ ! -e /root/passwall2-apk-backup ] && [ ! -L /root/passwall2-apk-backup ] || block 'Inspect the retained failure backup before retrying.'
+    if [ -e /root/passwall2-apk-backup ] || [ -L /root/passwall2-apk-backup ]; then
+        block 'Inspect the retained failure backup before retrying.'
+    fi
     [ ! -e "$LAST" ] || [ -f "$LAST" ] || block 'Invalid previous backup path.'
     for path in /etc/config/passwall2 /etc/config/passwall2_server /etc/config/firewall /etc/config/dhcp /etc/apk/world "$LAST"; do
         [ ! -L "$path" ] || block "Cannot safely maintain a symlink: $path"
@@ -485,7 +487,9 @@ backup() {
         [ "$path" = /etc/config ] || printf '%s\n' "$path" >> "$WORK/restore-list"
     done < "$WORK/config-paths"
     while IFS= read -r path; do
-        [ -f "$path" ] && [ ! -L "$path" ] || block 'Unsafe configuration or data file.'
+        if [ ! -f "$path" ] || [ -L "$path" ]; then
+            block 'Unsafe configuration or data file.'
+        fi
         sha256sum "$path" >> "$WORK/config-hashes"
     done < "$WORK/restore-list"
     tar -czf "$BACKUP/config.tgz" -C / "$@" || fail 'Cannot save configuration backup.'
@@ -562,9 +566,9 @@ restore_configs() {
             if [ "$COMMIT_STARTED" = 0 ]; then
                 rm -f "/etc/config/$svc" || return 1
             elif [ -f "/usr/share/$svc/0_default_config" ]; then
-                cp "/usr/share/$svc/0_default_config" "/etc/config/$svc" || return 1 || return 1
+                cp "/usr/share/$svc/0_default_config" "/etc/config/$svc" || return 1
             elif [ -f "$WORK/extracted/etc/config/$svc" ]; then
-                cp "$WORK/extracted/etc/config/$svc" "/etc/config/$svc" || return 1 || return 1
+                cp "$WORK/extracted/etc/config/$svc" "/etc/config/$svc" || return 1
             else
                 rm -f "/etc/config/$svc" || return 1
             fi
@@ -666,7 +670,9 @@ apply() {
         fi
     done < "$WORK/services"
     MAINTENANCE=0
-    [ ! -L "$LAST" ] && [ ! -d "$LAST" ] || fail 'Cannot rotate backup safely.'
+    if [ -L "$LAST" ] || [ -d "$LAST" ]; then
+        fail 'Cannot rotate backup safely.'
+    fi
     mv -f "$BACKUP/config.tgz" "$LAST" || fail 'Cannot retain configuration backup.'
     info "Копия настроек до операции: $LAST. Храните её в защищённом месте."
     info 'Готово. Конфигурация и состояния служб сохранены.'
@@ -686,7 +692,9 @@ cleanup() {
         # Only pre-commit failures leave old programs known to be intact.
         if [ "$RESTORED" = 1 ] && [ "$COMMIT_STARTED" = 0 ]; then
             while IFS='|' read -r svc enabled running; do
-                [ "$svc" != dnsmasq ] && [ "$running" = 1 ] && [ -x "/etc/init.d/$svc" ] || continue
+                if [ "$svc" = dnsmasq ] || [ "$running" != 1 ] || [ ! -x "/etc/init.d/$svc" ]; then
+                    continue
+                fi
                 timeout 180 "/etc/init.d/$svc" restart > "$BACKUP/recover-$svc.log" 2>&1 || printf 'Cannot restart %s.\n' "$svc" >&2
             done < "$WORK/services"
         fi
@@ -788,7 +796,9 @@ github_asset() {
     ' "$WORK/metadata" || block 'Имя или версия APK не совпадают с релизом.'
     apk --allow-untrusted extract --destination "$WORK/extracted" "$LOCAL_APK" > "$WORK/extract.log" 2>&1 || block 'Не удалось прочитать проверенный APK.'
     MIN_XRAY=$(sed -n 's/^[[:space:]]*local xray_min_version = "\([0-9.]*\)"[[:space:]]*$/\1/p' "$WORK/extracted/usr/lib/lua/luci/passwall2/util_xray.lua" 2>/dev/null || true)
-    [ -n "$MIN_XRAY" ] && valid_version "$MIN_XRAY" || block 'Не удалось определить минимальную версию Xray из APK.'
+    if [ -z "$MIN_XRAY" ] || ! valid_version "$MIN_XRAY"; then
+        block 'Не удалось определить минимальную версию Xray из APK.'
+    fi
     valid_version "$XR_RUNTIME" || block 'Не удалось определить рабочую версию Xray; обновите Xray отдельно через LuCI.'
     [ "$(compare "$XR_RUNTIME" "$MIN_XRAY")" != '<' ] || block "Xray $XR_RUNTIME несовместим с новым PassWall2. Сначала обновите Xray через LuCI до $MIN_XRAY или новее."
 }
@@ -879,9 +889,10 @@ update_passwall() {
                 [ ! -L "$archive" ] || block "Ссылка вместо APK в cache: $pkg"
                 [ "$found" = 0 ] || block "Неоднозначный архив зависимости: $pkg"
                 if ! update_apk --no-network verify "$archive" >/dev/null 2>&1; then
-                    update_apk --no-network fetch --output "$WORK/verified" "$pkg" > "$WORK/verify.log" 2>&1 &&
-                        cmp -s "$archive" "$WORK/verified/$pkg-$version.apk" ||
+                    if ! update_apk --no-network fetch --output "$WORK/verified" "$pkg" > "$WORK/verify.log" 2>&1 ||
+                       ! cmp -s "$archive" "$WORK/verified/$pkg-$version.apk"; then
                         block "Подпись зависимости не подтверждена: $pkg"
+                    fi
                 fi
                 found=1
             done
