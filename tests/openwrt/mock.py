@@ -29,10 +29,12 @@ def runtime(version):
 
 def service(name, action):
     if name == 'dnsmasq' and action == '--version':
-        print('Compile time options: ' + ('' if state.get('dns_without_nftset') else 'nftset'))
+        print('Compile time options: ' + ('no-nftset' if state.get('dns_without_nftset') else 'nftset'))
         return 0
     svc = state['services'][name]
     proc = root / 'proc' / {'passwall2': '101', 'passwall2_server': '102', 'dnsmasq': '103'}[name]
+    if action == 'stop' and state.get('fail_stop') == name:
+        return 1
     if action in ('enabled', 'running'):
         return 0 if svc[action] else 1
     if action in ('enable', 'disable'):
@@ -159,6 +161,13 @@ elif command == 'apk':
         if '=' in tail[-1]:
             print('ERROR: unable to select package', file=sys.stderr)
             sys.exit(1)
+        if tail[-1] != 'luci-app-passwall2':
+            assert '--allow-untrusted' not in args and '--no-network' in args
+            if state.get('bad_dependency_signature') or not state.get('cached'):
+                sys.exit(1)
+            dest = Path(tail[tail.index('--output') + 1])
+            (dest / f'{tail[-1]}-1.0-r1.apk').write_text('signed dependency fixture')
+            sys.exit(0)
         assert tail[-1] == 'luci-app-passwall2', tail
         if '--url' in tail:
             # APK 3.0.5 can skip URL output when a local archive already exists.
@@ -191,12 +200,20 @@ elif command == 'apk':
     elif op == 'cache':
         if state.get('download_failure'):
             sys.exit(1)
-        cache = root / 'etc/apk/cache'
+        assert '--allow-untrusted' not in args
+        cache = Path(args[args.index('--cache-dir') + 1])
+        assert cache.is_relative_to(root / 'tmp')
+        if state.get('concurrent_edit'):
+            (root / 'etc/config/passwall2').write_text('concurrent edit\n')
+        if state.get('tampered'):
+            for asset in cache.parent.glob('luci-app-passwall2-*.apk'):
+                asset.write_text('unexpected content')
         cache.mkdir(exist_ok=True)
         for arg in tail:
             if '=' in arg:
                 name, version = arg.split('=', 1)
-                (cache / f'{name}-{version}.12345678.apk').write_text('signed dependency fixture')
+                (cache / f'{name}-{version}.12345678.apk').write_text(
+                    'wrong file' if state.get('corrupt_cache') else 'signed dependency fixture')
         state['cached'] = True
         save()
     elif op == 'verify':
@@ -231,7 +248,14 @@ elif command == 'apk':
         if 'luci-app-passwall2' in touched:
             for svc in ('passwall2', 'passwall2_server'):
                 state['services'][svc]['enabled'] = True
+        if state.get('unexpected_language'):
+            installed['luci-i18n-passwall2-ru'] = '1.0-r1'
+        if state.get('dns_lost'):
+            state['services']['dnsmasq']['running'] = False
+        if state.get('other_change'):
+            (root / 'etc/config/network').write_text('external edit\n')
         if 'dnsmasq-full' in touched:
+            state['dns_without_nftset'] = state.get('broken_full', False)
             state['services']['dnsmasq']['enabled'] = True
         for arg in tail:
             if not arg.startswith('--'):

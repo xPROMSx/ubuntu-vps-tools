@@ -41,27 +41,51 @@ Update SSH keys on the server:
 )
 ```
 
-Download or update the PassWall2 manager on the OpenWrt router:
+Download or update the PassWall2 manager on the OpenWrt router.
+Use the current command from a trusted copy of this README. It checks the
+expected SHA-256 before replacing the script and keeps the previous different
+file as `/root/passwall2-apk-repo.sh.prev`. A mismatch stops the download.
+Review the revision before using a changed pin. The command does not install packages.
 
 ```sh
 (
   set -eu
-  script=$(mktemp /root/.passwall2-apk-repo.XXXXXX)
-  trap 'rm -f "$script"' EXIT
+  umask 077
+  dest=/root/passwall2-apk-repo.sh
+  expected=c0d62cf9771af3fb7ee6a82a15ce5e017cd072387d0b8bb0441051b5af9080c1
+  url=https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt/passwall2-apk-repo.sh
+  tmp=$(mktemp -d /root/.pw2-download.XXXXXX)
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  url=https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt/passwall2-apk-repo.sh
-  if ! (unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
-        wget -T 30 -O "$script" "$url"); then
+  download_pw2() (
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+    if [ "$1" = proxy ]; then
+      export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
+    fi
+    set -- -T 30 -O "$tmp/new" "$url"
+    if wget --help 2>&1 | grep -q -- '--tries'; then set -- -t 1 "$@"; fi
+    wget "$@"
+  )
+  if ! download_pw2 direct; then
     [ -n "${PROXY:-}" ] || exit 1
-    (export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
-     unset all_proxy ALL_PROXY no_proxy NO_PROXY
-     wget -T 30 -O "$script" "$url")
+    download_pw2 proxy
   fi
-  test -s "$script"
-  busybox ash -n "$script"
-  chmod 0600 "$script"
-  mv "$script" /root/passwall2-apk-repo.sh
+  printf '%s  %s\n' "$expected" "$tmp/new" | sha256sum -c -
+  busybox ash -n "$tmp/new"
+  chmod 0600 "$tmp/new"
+  for path in "$dest" "$dest.prev"; do
+    [ ! -L "$path" ] || exit 1
+    [ ! -e "$path" ] || [ -f "$path" ] || exit 1
+  done
+  if [ -f "$dest" ]; then
+    if cmp -s "$dest" "$tmp/new"; then chmod 0600 "$dest"; exit 0; fi
+    cp "$dest" "$tmp/previous"
+    chmod 0600 "$tmp/previous"
+    mv -f "$tmp/previous" "$dest.prev"
+  fi
+  mv -f "$tmp/new" "$dest"
 )
 ```
 

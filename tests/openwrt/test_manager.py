@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tarfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
@@ -111,6 +112,37 @@ class ManagerTests(unittest.TestCase):
     def assert_no_mutation(self):
         self.assertEqual(self.state.get('commits', 0), 0)
         self.assertFalse([c for c in self.calls if c[0] in self.state['services'] and c[1][0] not in ('enabled', 'running', '--version')])
+
+    def test_readme_loader_pin_rotation_and_failure(self):
+        memo = (REPO / 'README.md').read_text().split('Download or update the PassWall2 manager')[1]
+        block = memo.split('```sh\n', 1)[1].split('```', 1)[0]
+        self.assertIn('expected=' + hashlib.sha256(SOURCE.encode()).hexdigest(), block)
+        block = block.replace('/root/', str(self.root / 'root') + '/')
+        self.assertNotIn('=/root/', block)
+        fixture = self.root / 'fixture'
+        dest = self.root / 'root/passwall2-apk-repo.sh'
+        prev = dest.with_name(dest.name + '.prev')
+        dest.write_text('old manager')
+        mock = """wget() {
+            if [ "$1" = --help ]; then echo --tries; return; fi
+            [ "$1" = -t ] && [ "$2" = 1 ] && [ "$5" = -O ] || return 1
+            if [ "$ROUTE" = proxy ] && [ -z "${https_proxy:-}" ]; then return 1; fi
+            cp "$FIXTURE" "$6"
+        }
+        """
+        for route, content, success in [('direct', 'echo truncated', False), ('proxy', SOURCE, True),
+                                        ('direct', SOURCE, True), ('direct', 'echo different', False)]:
+            fixture.write_text(content)
+            result = subprocess.run([BUSYBOX, 'ash', '-c', mock + block], capture_output=True, timeout=10,
+                                    env=dict(self.env, ROUTE=route, FIXTURE=str(fixture), PROXY='http://proxy.invalid'))
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if prev.exists() or success:
+                self.assertEqual(prev.read_text(), 'old manager')
+                self.assertEqual(dest.read_text(), SOURCE)
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+            else:
+                self.assertEqual(dest.read_text(), 'old manager')
+            self.assertFalse(list(dest.parent.glob('.pw2-download.*')))
 
     def test_noninteractive_no_arguments_is_safe(self):
         result = self.run_manager()
@@ -359,6 +391,137 @@ class ManagerTests(unittest.TestCase):
         result = self.run_manager('install')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Run as root.', self.output)
+        self.assert_no_mutation()
+
+    def test_language_postcondition_fails_closed(self):
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.state['unexpected_language'] = True
+        self.plan([('Upgrading', MAIN, PW)])
+        self.assertNotEqual(self.run_manager('update').returncode, 0)
+        self.assertIn('localization change', self.output)
+        self.assertNotIn('Готово.', self.output)
+        self.assertTrue((self.root / 'root/passwall2-apk-backup/config.tgz').exists())
+
+    def test_dns_lost_after_update_is_reported(self):
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.state['services']['dnsmasq']['running'] = True
+        self.state['dns_lost'] = True
+        self.plan([('Upgrading', MAIN, PW)])
+        self.assertNotEqual(self.run_manager('update').returncode, 0)
+        self.assertIn('dnsmasq has stopped', self.output)
+        self.assertNotIn('Готово.', self.output)
+
+    def test_cancel_preserves_active_proxy_and_backup(self):
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.plan([('Upgrading', MAIN, PW)])
+        self.put('root/passwall2-apk-last.tgz', 'prior')
+        for reply in ('n\n', '', '\n'):
+            self.assertEqual(self.run_manager('update', answer=reply).returncode, 0, self.output)
+            self.assert_no_mutation()
+            self.assertEqual((self.root / 'root/passwall2-apk-last.tgz').read_text(), 'prior')
+
+    def test_clean_update_no_language_or_extra_repository(self):
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.plan([('Upgrading', MAIN, PW)])
+        self.assertEqual(self.run_manager('update').returncode, 0, self.output)
+        self.assertNotIn('luci-i18n-passwall2-ru', self.state['installed'])
+        self.assertFalse(any('update' in args for cmd, args, _ in self.calls if cmd == 'apk'))
+
+    def test_existing_translation_not_modified(self):
+        ru = 'luci-i18n-passwall2-ru'
+        self.state['installed'][ru] = '1.0-r1'
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.plan([('Upgrading', MAIN, PW)])
+        self.assertEqual(self.run_manager('update').returncode, 0, self.output)
+        self.assertEqual(self.state['installed'][ru], '1.0-r1')
+
+    def test_install_rejects_language(self):
+        self.asu_install()
+        self.state['closure'].append('luci-i18n-passwall2-ru')
+        self.plan([('Installing', MAIN, PW), ('Installing', 'luci-i18n-passwall2-ru', '1.0-r1')])
+        self.assertNotEqual(self.run_manager('install').returncode, 0)
+        self.assert_no_mutation()
+
+    def test_install_restores_chinadns_if_available(self):
+        self.asu_install()
+        self.state['available']['chinadns-ng'] = '1.0-r1'
+        self.state['closure'].append('chinadns-ng')
+        self.plan([('Installing', MAIN, PW), ('Installing', 'chinadns-ng', '1.0-r1')])
+        self.assertEqual(self.run_manager('install').returncode, 0, self.output)
+        self.assertEqual(self.state['installed']['chinadns-ng'], '1.0-r1')
+        self.assertNotIn('luci-i18n-passwall2-ru', self.state['installed'])
+
+    def test_index_authenticated_dkjson_on_update(self):
+        self.state.update(standalone_untrusted=True, offline_needs_cache=True)
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.plan([('Installing', 'dkjson', '1.0-r1'), ('Upgrading', MAIN, PW)])
+        self.assertEqual(self.run_manager('update').returncode, 0, self.output)
+        self.assertEqual(self.state['installed']['dkjson'], '1.0-r1')
+        self.assertTrue(any('fetch' in args and '--allow-untrusted' not in args
+                            for cmd, args, _ in self.calls if cmd == 'apk'))
+
+    def test_tampered_dependency_or_release(self):
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.state.update(standalone_untrusted=True, offline_needs_cache=True)
+        self.plan([('Installing', 'dkjson', '1.0-r1'), ('Upgrading', MAIN, PW)])
+        for flag in ('tampered', 'corrupt_cache'):
+            self.state[flag] = True
+            self.assertNotEqual(self.run_manager('update').returncode, 0)
+            self.assert_no_mutation()
+            del self.state[flag]
+
+    def test_wrong_github_apk_metadata(self):
+        self.state.update(signed_version='99.0-r1')
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.plan([('Upgrading', MAIN, PW)])
+        self.assertNotEqual(self.run_manager('update').returncode, 0)
+        self.assertIn('Имя или версия', self.output)
+        self.assert_no_mutation()
+
+    def test_backup_rotates_only_after_success_and_preserves_other_files(self):
+        last = self.root / 'root/passwall2-apk-last.tgz'
+        self.put('etc/config/network', 'old network\n')
+        self.state['other_change'] = True
+        for value in ('first', 'second'):
+            self.state['installed'][MAIN] = '26.9.12-r1'
+            self.plan([('Upgrading', MAIN, PW)])
+            self.put('etc/config/passwall2', value)
+            self.assertEqual(self.run_manager('update').returncode, 0, self.output)
+            self.assertEqual(last.stat().st_mode & 0o777, 0o600)
+            with tarfile.open(last) as backup:
+                self.assertEqual(backup.extractfile('etc/config/passwall2').read(), value.encode())
+                self.assertIn('etc/config/network', backup.getnames())
+            self.assertEqual((self.root / 'etc/config/network').read_text(), 'external edit\n')
+        prior = last.read_bytes()
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.state['commit_failure'] = True
+        self.assertNotEqual(self.run_manager('update').returncode, 0)
+        self.assertEqual(last.read_bytes(), prior)
+        self.assertTrue((self.root / 'root/passwall2-apk-backup/config.tgz').exists())
+
+    def test_change_during_review_stops_before_services(self):
+        self.asu_install()
+        self.state['concurrent_edit'] = True
+        self.assertNotEqual(self.run_manager('install').returncode, 0)
+        self.assert_no_mutation()
+        self.assertEqual((self.root / 'etc/config/passwall2').read_text(), 'concurrent edit\n')
+
+    def test_precommit_stop_failure_restores_old_running_service(self):
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.state['fail_stop'] = 'passwall2_server'
+        self.plan([('Upgrading', MAIN, PW)])
+        saved = (self.root / 'etc/config/passwall2').read_bytes()
+        self.assertNotEqual(self.run_manager('update').returncode, 0)
+        self.assertEqual(self.state.get('commits', 0), 0)
+        self.assertTrue(self.state['services']['passwall2']['running'])
+        self.assertEqual((self.root / 'etc/config/passwall2').read_bytes(), saved)
+
+    def test_update_rejects_no_nftset_without_stopping_proxy(self):
+        self.state.update(dns_without_nftset=True)
+        self.state['installed'][MAIN] = '26.9.12-r1'
+        self.plan([('Upgrading', MAIN, PW)])
+        self.assertNotEqual(self.run_manager('update').returncode, 0)
+        self.assertIn('nftset', self.output)
         self.assert_no_mutation()
 
     def test_current_update_does_not_install_or_restart(self):

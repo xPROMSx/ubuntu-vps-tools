@@ -16,7 +16,8 @@ REPO_FILE=/etc/apk/repositories.d/passwall2.list
 WORK='' BACKUP='' LOCKED=0 MAINTENANCE=0 COMMIT=add
 MODE=update SWAP_DNS='' DNS_CHANGE=0 XRAY_CHANGE=0 ADD_FIREWALL=0 LOCAL_APK=''
 PW_INST='' PW_AVAIL='' XR_INST='' XR_AVAIL='' XR_RUNTIME='' XR_PATH=''
-MIN_XRAY='' TARGET_PW=''
+MIN_XRAY='' TARGET_PW='' RELEASE_HASH='' RESTORED=0 COMMIT_STARTED=0
+LAST=/root/passwall2-apk-last.tgz
 GREEN='' YELLOW='' RED='' RESET=''
 if [ -t 1 ] && [ -z "${NO_COLOR+x}" ]; then
     case "${TERM:-}" in xterm*|screen*|tmux*|linux|rxvt*|vt100|ansi)
@@ -140,6 +141,11 @@ repository_best() {
 signed_package_url() {
     apk_run fetch --simulate --url --output "$WORK/package" "$MAIN" > "$WORK/package-url" 2>/dev/null
 }
+has_nftset() {
+    local options
+    options=$(dnsmasq --version 2>/dev/null) || return 1
+    printf '%s\n' "$options" | grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)'
+}
 select_targets() {
     local file needed=0 pkg old url name version
     PW_AVAIL=$(repository_best "$MAIN")
@@ -152,8 +158,8 @@ select_targets() {
         TARGET_PW=$PW_AVAIL
         printf '%s=%s\n' "$MAIN" "$PW_AVAIL" >> "$WORK/targets"
     fi
-    # Inspect the actual signed candidate, not a release table or mutable main.
-    if [ "$TARGET_PW" = "$PW_AVAIL" ]; then
+    # A repair must satisfy the installed app, even when the feed has changed.
+    if [ -z "$PW_INST" ]; then
         network signed_package_url >/dev/null 2>&1 || fail 'Cannot resolve signed PassWall2 package URL.'
         url=$(cat "$WORK/package-url")
         case "$url" in
@@ -208,8 +214,16 @@ select_targets() {
         for pkg in geoview kmod-nft-socket kmod-nft-tproxy; do
             [ -n "$(installed_version "$pkg")" ] || printf '%s\n' "$pkg" >> "$WORK/targets"
         done
+        if [ -z "$(installed_version chinadns-ng)" ]; then
+            version=$(repository_best chinadns-ng)
+            if [ -n "$version" ]; then
+                printf 'chinadns-ng=%s\n' "$version" >> "$WORK/targets"
+            else
+                info 'ChinaDNS-NG недоступен в репозитории PassWall. Проверьте работу DNS через dnsmasq.'
+            fi
+        fi
         # Upstream's firewall4 mode requires dnsmasq compiled with nftset.
-        if ! dnsmasq --version 2>/dev/null | grep -qw nftset; then
+        if ! has_nftset; then
             [ -z "$(installed_version dnsmasq-full)" ] || block 'dnsmasq-full does not provide nftset; inspect DNS manually.'
             for pkg in dnsmasq dnsmasq-dhcpv6; do
                 old=$(installed_version "$pkg")
@@ -282,10 +296,13 @@ check_plan() {
         fi
     done < "$2"
 }
+update_apk() {
+    apk --cache-dir "$WORK/cache" --timeout 30 "$@"
+}
 package_operation() {
     case "$COMMIT" in
         fix) apk_run fix --reinstall "$@";;
-        local) apk --allow-untrusted add "$@";;
+        local) update_apk --allow-untrusted add "$@";;
         *) apk_run add "$@";;
     esac
 }
@@ -347,6 +364,12 @@ config_paths() {
     local path asset
     asset=$(uci -q get 'passwall2.@global_rules[0].v2ray_location_asset' 2>/dev/null || true)
     asset=${asset:-/usr/share/v2ray}
+    case "$asset/" in
+        */../*|*/./*|*'
+'*) block 'Unsafe geodata directory.';;
+        /*) ;;
+        *) block 'Geodata directory must be absolute.';;
+    esac
     for path in /etc/config /usr/share/passwall2/direct_ip /usr/share/passwall2/domains_excluded \
         /usr/share/v2ray/geoip.dat /usr/share/v2ray/geosite.dat "$asset/geoip.dat" "$asset/geosite.dat"; do
         [ ! -e "$path" ] || printf '%s\n' "$path"
@@ -354,7 +377,7 @@ config_paths() {
 }
 check_idle() {
     local changes
-    changes=$(uci -q changes 2>/dev/null || true)
+    changes=$(uci -q changes 2>/dev/null) || block 'Cannot verify pending UCI changes.'
     [ -z "$changes" ] || block 'Save/apply pending UCI changes first.'
     # These upstream flock files persist while idle; existence is not activity.
     local lock
@@ -364,7 +387,11 @@ check_idle() {
 }
 check_paths() {
     local path
-    for path in /etc/config/passwall2 /etc/config/passwall2_server /etc/apk/world; do
+    if [ -e /root/passwall2-apk-backup ] || [ -L /root/passwall2-apk-backup ]; then
+        block 'Inspect the retained failure backup before retrying.'
+    fi
+    [ ! -e "$LAST" ] || [ -f "$LAST" ] || block 'Invalid previous backup path.'
+    for path in /etc/config/passwall2 /etc/config/passwall2_server /etc/config/firewall /etc/config/dhcp /etc/apk/world "$LAST"; do
         [ ! -L "$path" ] || block "Cannot safely maintain a symlink: $path"
     done
     [ "$MODE" = install ] || return 0
@@ -429,23 +456,54 @@ prefetch() {
     cmp -s "$WORK/world-before" /etc/apk/world || block 'APK world changed during preparation; rerun check.'
     check_idle
 }
+# Freeze the inputs reviewed by the user across the confirmation prompt.
+review_state() {
+    local path
+    for path in /etc/config/passwall2 /etc/config/passwall2_server /etc/config/dhcp /etc/config/firewall "$XR_PATH"; do
+        if [ -f "$path" ]; then sha256sum "$path" || return 1
+        else printf 'absent %s\n' "$path"; fi
+    done
+}
+review_plan() {
+    check_paths
+    check_idle
+    review_state > "$WORK/reviewed"
+    info 'Переводы LuCI не устанавливаются. Существующие переводы сохраняются.'
+}
 backup() {
     local path svc
+    check_paths
+    review_state > "$WORK/current"
+    cmp -s "$WORK/reviewed" "$WORK/current" || block 'Configuration or Xray changed during review. Run again.'
     BACKUP=/root/passwall2-apk-backup
     [ ! -e "$BACKUP" ] || block 'Move the previous /root/passwall2-apk-backup aside before another change.'
     mkdir "$BACKUP"
     config_paths > "$WORK/config-paths"
     : > "$WORK/config-hashes"
+    : > "$WORK/restore-list"
     set --
     while IFS= read -r path; do
         set -- "$@" "${path#/}"
-        if [ -d "$path" ]; then
-            find "$path" -type f -exec sha256sum '{}' ';' >> "$WORK/config-hashes"
-        else
-            sha256sum "$path" >> "$WORK/config-hashes"
-        fi
     done < "$WORK/config-paths"
+    # Keep a full emergency UCI copy. Restore only affected files.
+    for path in /etc/config/passwall2 /etc/config/passwall2_server /etc/config/dhcp /etc/config/firewall; do
+        [ ! -e "$path" ] || printf '%s\n' "$path" >> "$WORK/restore-list"
+    done
+    while IFS= read -r path; do
+        [ "$path" = /etc/config ] || printf '%s\n' "$path" >> "$WORK/restore-list"
+    done < "$WORK/config-paths"
+    while IFS= read -r path; do
+        if [ ! -f "$path" ] || [ -L "$path" ]; then
+            block 'Unsafe configuration or data file.'
+        fi
+        sha256sum "$path" >> "$WORK/config-hashes"
+    done < "$WORK/restore-list"
     tar -czf "$BACKUP/config.tgz" -C / "$@" || fail 'Cannot save configuration backup.'
+    chmod 0600 "$BACKUP/config.tgz"
+    tar -tzf "$BACKUP/config.tgz" > "$WORK/members" || fail 'Unreadable configuration backup.'
+    while IFS= read -r path; do
+        grep -Fxq "${path#/}" "$WORK/members" || fail 'Incomplete configuration backup.'
+    done < "$WORK/restore-list"
     cp "$WORK/world-before" "$WORK/plan" "$BACKUP/"
     : > "$WORK/services"
     for svc in passwall2 passwall2_server dnsmasq; do
@@ -466,7 +524,9 @@ backup() {
         printf '%s|%s|%s\n' "$svc" "$enabled" "$running" >> "$WORK/services"
     done
     cp "$WORK/services" "$BACKUP/"
-    # Detect a binary change (for example App Update) between plan and commit.
+    check_idle
+    review_state > "$WORK/current"
+    cmp -s "$WORK/reviewed" "$WORK/current" || block 'Settings changed during backup.'
     if [ -x "$XR_PATH" ]; then sha "$XR_PATH" > "$WORK/xray-hash"; fi
 }
 service_flags() {
@@ -474,11 +534,12 @@ service_flags() {
     while IFS='|' read -r svc enabled running; do
         [ "$svc" != dnsmasq ] || [ "$DNS_CHANGE" = 1 ] || continue
         [ -x "/etc/init.d/$svc" ] || continue
-        if [ "$enabled" = 1 ]; then "/etc/init.d/$svc" enable; else "/etc/init.d/$svc" disable; fi
+        if [ "$enabled" = 1 ]; then "/etc/init.d/$svc" enable || return 1
+        else "/etc/init.d/$svc" disable || return 1; fi
     done < "$WORK/services"
 }
 maintenance() {
-    local svc
+    local svc tmp
     for svc in passwall2 passwall2_server; do
         [ ! -L "/etc/config/$svc" ] || block "Cannot safely maintain a symlinked $svc configuration."
     done
@@ -486,22 +547,36 @@ maintenance() {
     for svc in passwall2 passwall2_server; do
         [ ! -x "/etc/init.d/$svc" ] || timeout 60 "/etc/init.d/$svc" stop || fail "Cannot stop $svc."
         # OpenWrt postinst starts init scripts. Give them an inert configuration.
-        printf "config global\n option enabled '0'\n option socks_enabled '0'\n option acl_enable '0'\nconfig global_delay\n option start_daemon '0'\n" > "/etc/config/$svc"
+        tmp=$(mktemp "/etc/config/.$svc.XXXXXX")
+        printf "config global\n option enabled '0'\n option socks_enabled '0'\n option acl_enable '0'\nconfig global_delay\n option start_daemon '0'\n" > "$tmp"
+        mv "$tmp" "/etc/config/$svc"
     done
 }
 restore_configs() {
-    # Extract only files present before the operation; new vendor files survive.
-    tar -xzf "$BACKUP/config.tgz" -C / || return 1
-    local svc
+    local svc path
+    set --
+    while IFS= read -r path; do
+        [ ! -L "$path" ] || return 1
+        [ ! -e "$path" ] || [ -f "$path" ] || return 1
+        if [ -f "$path" ] && sha256sum "$path" | grep -Fxq -f "$WORK/config-hashes"; then continue; fi
+        set -- "$@" "${path#/}"
+    done < "$WORK/restore-list"
+    if [ "$#" -gt 0 ]; then tar -xzf "$BACKUP/config.tgz" -C / "$@" || return 1; fi
+    if [ -s "$WORK/config-hashes" ]; then
+        sha256sum -c "$WORK/config-hashes" >/dev/null 2>&1 || return 1
+    fi
     for svc in passwall2 passwall2_server; do
-        if ! tar -tzf "$BACKUP/config.tgz" | grep -Fxq "etc/config/$svc"; then
+        if ! grep -Fxq "etc/config/$svc" "$WORK/members"; then
+            [ ! -L "/etc/config/$svc" ] || return 1
             # A clean install receives vendor defaults, not the inert placeholder.
-            if [ -f "/usr/share/$svc/0_default_config" ]; then
+            if [ "$COMMIT_STARTED" = 0 ]; then
+                rm -f "/etc/config/$svc" || return 1
+            elif [ -f "/usr/share/$svc/0_default_config" ]; then
                 cp "/usr/share/$svc/0_default_config" "/etc/config/$svc" || return 1
             elif [ -f "$WORK/extracted/etc/config/$svc" ]; then
                 cp "$WORK/extracted/etc/config/$svc" "/etc/config/$svc" || return 1
             else
-                rm -f "/etc/config/$svc"
+                rm -f "/etc/config/$svc" || return 1
             fi
         fi
     done
@@ -549,13 +624,16 @@ apply() {
     local arg svc enabled running actual
     set --
     while IFS= read -r arg; do set -- "$@" "$arg"; done < "$WORK/targets"
+    COMMIT_STARTED=1
     # Exactly one commit, with cached signed packages. No network retry/rollback.
     package_operation --no-network "$@" > "$BACKUP/install.log" 2>&1 || fail 'APK failed; not retried. Review the backup and installed state.'
     for svc in passwall2 passwall2_server; do
         [ ! -x "/etc/init.d/$svc" ] || timeout 60 "/etc/init.d/$svc" stop || fail "Cannot stop postinst $svc."
     done
     restore_configs || fail 'Configuration restoration failed; retain the backup.'
-    sha256sum -c "$WORK/config-hashes" >/dev/null 2>&1 || fail 'Configuration preservation verification failed; retain the backup.'
+    RESTORED=1
+    [ -x /etc/init.d/passwall2 ] || fail 'Missing PassWall2 service after APK transaction.'
+    has_nftset || fail 'dnsmasq does not report nftset after installation.'
     if [ "$ADD_FIREWALL" = 1 ]; then
         # Required upstream integration, only an absent, application-owned section.
         uci -q set firewall.passwall2=include
@@ -598,17 +676,42 @@ apply() {
             timeout 60 "/etc/init.d/$svc" stop || fail "Cannot preserve stopped state: $svc"
         fi
     done < "$WORK/services"
+    if [ "$DNS_CHANGE" = 0 ] && grep -Eq '^dnsmasq[|][01][|]1$' "$WORK/services"; then
+        /etc/init.d/dnsmasq running >/dev/null 2>&1 || fail 'Previously running dnsmasq has stopped.'
+    fi
+    apk --no-network list --installed --manifest > "$WORK/installed-after"
+    awk '$1 ~ /^luci-i18n-passwall2-/ {print}' "$WORK/installed-before" | sort > "$WORK/languages-before"
+    awk '$1 ~ /^luci-i18n-passwall2-/ {print}' "$WORK/installed-after" | sort > "$WORK/languages-after"
+    cmp -s "$WORK/languages-before" "$WORK/languages-after" || fail 'Unexpected PassWall2 localization change. Inspect installed packages.'
     MAINTENANCE=0
+    if [ -L "$LAST" ] || [ -d "$LAST" ]; then
+        fail 'Cannot rotate backup safely.'
+    fi
+    mv -f "$BACKUP/config.tgz" "$LAST" || fail 'Cannot retain configuration backup.'
+    info "Копия настроек до операции: $LAST. Храните её в защищённом месте."
     info 'Готово. Конфигурация и состояния служб сохранены.'
     info 'Проверьте DNS и выбранные узлы с клиента LAN: локальные проверки не подтверждают доступность.'
     rm -rf "$BACKUP"
     BACKUP=''
 }
 cleanup() {
-    local rc=$?
-    trap - EXIT HUP INT TERM
+    local rc=$? svc enabled running
+    trap - EXIT
+    trap '' HUP INT TERM
     if [ "$MAINTENANCE" = 1 ]; then
-        restore_configs || printf 'Configuration restoration NOT confirmed; inspect %s.\n' "$BACKUP" >&2
+        if [ "$RESTORED" = 0 ]; then
+            if restore_configs; then RESTORED=1
+            else printf 'Configuration restoration NOT confirmed; inspect %s.\n' "$BACKUP" >&2; fi
+        fi
+        # Only pre-commit failures leave old programs known to be intact.
+        if [ "$RESTORED" = 1 ] && [ "$COMMIT_STARTED" = 0 ]; then
+            while IFS='|' read -r svc enabled running; do
+                if [ "$svc" = dnsmasq ] || [ "$running" != 1 ] || [ ! -x "/etc/init.d/$svc" ]; then
+                    continue
+                fi
+                timeout 180 "/etc/init.d/$svc" restart > "$BACKUP/recover-$svc.log" 2>&1 || printf 'Cannot restart %s.\n' "$svc" >&2
+            done < "$WORK/services"
+        fi
         printf 'Service recovery is NOT confirmed; inspect current connectivity before retrying.\n' >&2
     fi
     if [ -n "$BACKUP" ]; then
@@ -695,12 +798,23 @@ github_asset() {
     if [ "$actual" != "$size" ] || [ "$(sha "$LOCAL_APK")" != "$digest" ]; then
         block 'Размер или SHA-256 APK не совпадает.'
     fi
-    mkdir -p "$WORK/extracted"
+    RELEASE_HASH=$digest
+    mkdir -p "$WORK/extracted" "$WORK/cache"
+    apk adbdump "$LOCAL_APK" > "$WORK/metadata" 2>/dev/null || block 'Не удалось прочитать метаданные APK.'
+    awk -v name="$MAIN" -v version="$PW_AVAIL" '
+        /^info:$/ {inside=1; next}
+        /^[^ ]/ {inside=0}
+        inside && /^  name: / {n++; if ($2!=name) bad=1}
+        inside && /^  version: / {v++; if ($2!=version) bad=1}
+        END {exit (bad || n!=1 || v!=1)}
+    ' "$WORK/metadata" || block 'Имя или версия APK не совпадают с релизом.'
     apk --allow-untrusted extract --destination "$WORK/extracted" "$LOCAL_APK" > "$WORK/extract.log" 2>&1 || block 'Не удалось прочитать проверенный APK.'
     MIN_XRAY=$(sed -n 's/^[[:space:]]*local xray_min_version = "\([0-9.]*\)"[[:space:]]*$/\1/p' "$WORK/extracted/usr/lib/lua/luci/passwall2/util_xray.lua" 2>/dev/null || true)
-    valid_version "$MIN_XRAY" || block 'Не удалось определить минимальную версию Xray из APK.'
+    if [ -z "$MIN_XRAY" ] || ! valid_version "$MIN_XRAY"; then
+        block 'Не удалось определить минимальную версию Xray из APK.'
+    fi
     valid_version "$XR_RUNTIME" || block 'Не удалось определить рабочую версию Xray; обновите Xray отдельно через LuCI.'
-    [ "$(compare "$XR_RUNTIME" "$MIN_XRAY")" != '<' ] || block 'Xray несовместим с новым PassWall2; обновите Xray отдельно через LuCI.'
+    [ "$(compare "$XR_RUNTIME" "$MIN_XRAY")" != '<' ] || block "Xray $XR_RUNTIME несовместим с новым PassWall2. Сначала обновите Xray через LuCI до $MIN_XRAY или новее."
 }
 
 update_plan() {
@@ -712,6 +826,9 @@ update_plan() {
     cp /etc/apk/world "$WORK/world-before"
     sha "$XR_PATH" > "$WORK/xray-prepared-hash"
     if ! package_operation --no-network --simulate "$LOCAL_APK" > "$WORK/plan" 2>&1; then
+        # Only a missing dependency needs repository indexes. Populate a new
+        # private cache using normal trust before simulating the local release.
+        network update_apk update > "$WORK/index.log" 2>&1 || block 'Не удалось проверить подписанные индексы зависимостей.'
         network online_simulation "$LOCAL_APK" >/dev/null 2>&1 || block 'Не удалось разрешить зависимости через существующие APK-репозитории.'
     fi
     parse_plan "$WORK/plan" > "$WORK/actions" || block 'Неизвестный формат APK-плана.'
@@ -724,7 +841,7 @@ update_plan() {
         [ "$action" = Installing ] || block "Небезопасное дополнительное действие APK: $action $pkg"
         case "$pkg" in
             libc|musl*|libubus*|libubox*|libuci|libblobmsg-json*) block "Системная библиотека в плане: $pkg";;
-            lib*|lyaml) ;;
+            lib*|lyaml|dkjson) ;;
             *) block "Небезопасное дополнительное действие APK: $action $pkg";;
         esac
     done < "$WORK/actions"
@@ -734,7 +851,7 @@ update_plan() {
     need=$((size * 2 + 16384))
     while IFS='|' read -r action pkg version; do
         [ "$pkg" != "$MAIN" ] || continue
-        size=$(apk query --fields installed-size "$pkg=$version" | awk '/^Installed-Size: / {print $2}')
+        size=$(update_apk query --fields installed-size "$pkg=$version" | awk '/^Installed-Size: / {print $2}')
         case "$size" in ''|*[!0-9]*) block "Не удалось определить размер пакета $pkg.";; esac
         need=$((need + size / 1024 + 1))
     done < "$WORK/actions"
@@ -758,9 +875,10 @@ update_passwall() {
         '=') info 'Уже актуально.'; return;;
         '>') info 'Установленная версия новее GitHub Latest; понижение не выполняется.'; return;;
     esac
+    has_nftset || block 'Для обновления нужен dnsmasq с nftset. Сначала проверьте установку.'
     github_asset
     update_plan
-    check_paths
+    review_plan
     printf '\nПлан обновления PassWall2 (GitHub SHA-256, без подписи feed):\n'
     awk -F '|' '{printf "  %s %s (%s)\n", $1, $2, $3}' "$WORK/actions"
     printf '  Xray: %s (%s), сохранить\n' "$XR_RUNTIME" "$XR_PATH"
@@ -772,24 +890,32 @@ update_passwall() {
         [ "$pkg" = "$MAIN" ] || set -- "$@" "$pkg=$version"
     done < "$WORK/actions"
     if [ "$#" -gt 0 ]; then
-        network apk cache download "$@" >/dev/null 2>&1 || fail 'Не удалось заранее скачать зависимости в APK cache; система не изменена.'
-        # --allow-untrusted is needed for the GitHub APK. Verify every matching
-        # cached dependency with the normal trusted keys before using that flag.
-        cache=/etc/apk/cache
-        [ -d "$cache" ] || cache=/var/cache/apk
+        network update_apk cache download "$@" >/dev/null 2>&1 || fail 'Не удалось заранее скачать зависимости в APK cache; система не изменена.'
+        # OpenWrt APKs may be authenticated by the signed index only. Never
+        # accept a dependency via the exception used for the GitHub APK.
+        cache="$WORK/cache"
+        mkdir "$WORK/verified"
         while IFS='|' read -r action pkg version; do
             [ "$pkg" != "$MAIN" ] || continue
             found=0
             for archive in "$cache/$pkg-$version."*.apk; do
                 [ -f "$archive" ] || continue
                 [ ! -L "$archive" ] || block "Ссылка вместо APK в cache: $pkg"
-                apk --no-network verify "$archive" >/dev/null 2>&1 || block "Подпись зависимости не подтверждена: $pkg"
+                [ "$found" = 0 ] || block "Неоднозначный архив зависимости: $pkg"
+                if ! update_apk --no-network verify "$archive" >/dev/null 2>&1; then
+                    if ! update_apk --no-network fetch --output "$WORK/verified" "$pkg" > "$WORK/verify.log" 2>&1 ||
+                       ! cmp -s "$archive" "$WORK/verified/$pkg-$version.apk"; then
+                        block "Подпись зависимости не подтверждена: $pkg"
+                    fi
+                fi
                 found=1
             done
             [ "$found" = 1 ] || block "Архив зависимости не найден в APK cache: $pkg"
         done < "$WORK/actions"
     fi
+    [ "$(sha "$LOCAL_APK")" = "$RELEASE_HASH" ] || block 'APK изменился после проверки.'
     package_operation --no-network --simulate "$LOCAL_APK" > "$WORK/offline-plan" 2>&1 || block 'Автономная симуляция после загрузки не удалась.'
+    grep -q '^OK:' "$WORK/offline-plan" || block 'Автономный план не подтверждён.'
     parse_plan "$WORK/offline-plan" > "$WORK/offline-actions" || block 'Неизвестный формат автономного плана.'
     cmp -s "$WORK/actions" "$WORK/offline-actions" || block 'APK-план изменился после загрузки.'
     apk --no-network list --installed --manifest > "$WORK/installed-now"
@@ -839,10 +965,10 @@ main() {
     select_targets
     simulate
     if [ ! -s "$WORK/actions" ]; then info 'Все необходимые компоненты уже установлены.'; return; fi
-    check_paths
+    review_plan
     space_check
     printf '\nПлан установки из подписанного APK-репозитория:\n'
-    cat "$WORK/plan"
+    awk -F '|' '{printf "  %s %s (%s)\n", $1, $2, $3}' "$WORK/actions"
     [ "$DNS_CHANGE" = 0 ] || info 'Внимание: для nftset обычный dnsmasq будет заменён на dnsmasq-full; DHCP-конфигурация будет сохранена.'
     [ "$ADD_FIREWALL" = 0 ] || info 'Будет добавлен отсутствующий firewall.passwall2 include.'
     printf '\nПрименить план? [y/N]: '
