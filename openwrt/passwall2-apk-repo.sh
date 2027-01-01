@@ -955,6 +955,9 @@ manager_files() {
             block "Небезопасный путь: $path"
         fi
     done
+    if [ -f "$PW2_BIN.prev" ]; then
+        manager_build "$PW2_BIN.prev" >/dev/null || block "Чужой файл $PW2_BIN.prev сохранён."
+    fi
     if [ -f "$PW2_KEEP" ] && ! cmp -s "$WORK/keep" "$PW2_KEEP"; then
         block "Существующее правило $PW2_KEEP отличается. Файл сохранён."
     fi
@@ -1026,6 +1029,7 @@ manage_self() {
     # Check both persistent paths before replacing a working command.
     manager_backup_list
     if [ -n "$current" ] && [ "$old" != "$expected" ]; then
+        [ "$(sha "$WORK/new")" = "$expected" ] || block 'Файл изменился во время проверки.'
         manager_files
         cp "$PW2_BIN" "$WORK/previous"
         [ "$(sha "$WORK/previous")" = "$old" ] || block 'Локальный менеджер изменился.'

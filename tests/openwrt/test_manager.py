@@ -16,6 +16,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = (REPO / 'openwrt/passwall2-apk-repo.sh').read_text()
+BUILD = int(re.search(r'^PW2_BUILD=(\d+)$', SOURCE, re.M)[1])
 MAIN = 'luci-app-passwall2'
 PW = '26.10.29-r1'
 XR = '26.10.21-r1'
@@ -141,8 +142,8 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
         return dest
 
-    def candidate(self, revision=2):
-        data = self.script.read_text().replace('PW2_BUILD=1\n', f'PW2_BUILD={revision}\n')
+    def candidate(self, revision=BUILD + 1):
+        data = self.script.read_text().replace(f'PW2_BUILD={BUILD}\n', f'PW2_BUILD={revision}\n')
         self.put('candidate', data)
         return data
 
@@ -173,7 +174,7 @@ class ManagerTests(unittest.TestCase):
             del self.state[flag]
 
     def test_setup_refuses_collisions_links_and_active_operations(self):
-        for name in ('usr/bin/pw2', 'lib/upgrade/keep.d/pw2-manager'):
+        for name in ('usr/bin/pw2', 'usr/bin/pw2.prev', 'lib/upgrade/keep.d/pw2-manager'):
             self.put(name, 'someone else')
             self.assertNotEqual(self.run_manager('setup').returncode, 0)
             self.assertEqual((self.root / name).read_text(), 'someone else')
@@ -207,6 +208,35 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(any(cmd == 'apk' and args != ['--version'] for cmd, args, _ in self.calls))
         self.assert_no_mutation()
 
+    def test_menu_upgrades_manager_only_then_reopens_new_version(self):
+        dest = self.setup_command()
+        self.candidate()
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen([str(dest)], stdin=slave, stdout=slave, stderr=slave, env=self.env)
+            os.close(slave)
+            os.write(master, b'4\ny\n\n5\n')
+            proc.wait(timeout=15)
+            output = b''
+            while True:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn(f'(сборка {BUILD})', output.decode())
+            self.assertIn(f'(сборка {BUILD + 1})', output.decode())
+            state = json.loads((self.root / 'state.json').read_text())
+            self.assertEqual(state.get('commits', 0), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
     def test_self_update_failure_preserves_old_command(self):
         dest = self.setup_command()
         old = dest.read_bytes()
@@ -218,7 +248,7 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), old)
             for key in opts:
                 del self.state[key]
-        for data in (new + '\nif\n', 'echo bad\n', new.replace('PW2_BUILD=2', 'PW2_BUILD=1') + '\n'):
+        for data in (new + '\nif\n', 'echo bad\n', self.script.read_text() + '\n'):
             self.put('candidate', data)
             self.assertNotEqual(self.run_manager('self-update').returncode, 0, self.output)
             self.assertEqual(dest.read_bytes(), old)

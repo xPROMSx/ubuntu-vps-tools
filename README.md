@@ -48,7 +48,7 @@ as root over SSH. It checks the SHA-256 and opens the menu without installing
 PassWall2. Use the current command from a trusted copy of this README.
 
 ```sh
-(f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; curl -fsSL --max-time 60 https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt/passwall2-apk-repo.sh -o "$f" && echo "d4e439212f2887b5d8f901b23cfac63024f1ba9484f4dc5e1f5ff647ad77124c  $f" | sha256sum -c - && busybox ash -n "$f" && sh "$f" setup) && pw2
+(f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; curl -fsSL --max-time 60 https://raw.githubusercontent.com/xPROMSx/ubuntu-vps-tools/main/openwrt/passwall2-apk-repo.sh -o "$f" && echo "eaa312143b0107aa68f4b15c91856a60833eb6e3970f04cebb7228475f75a66e  $f" | sha256sum -c - && busybox ash -n "$f" && sh "$f" setup) && pw2
 ```
 
 Run `pw2` for the local menu. Choose **1** after ASU to reinstall PassWall2,
