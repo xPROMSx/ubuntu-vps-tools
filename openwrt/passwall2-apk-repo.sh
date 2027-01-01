@@ -364,6 +364,12 @@ config_paths() {
     local path asset
     asset=$(uci -q get 'passwall2.@global_rules[0].v2ray_location_asset' 2>/dev/null || true)
     asset=${asset:-/usr/share/v2ray}
+    case "$asset/" in
+        */../*|*/./*|*'
+'*) block 'Unsafe geodata directory.';;
+        /*) ;;
+        *) block 'Geodata directory must be absolute.';;
+    esac
     for path in /etc/config /usr/share/passwall2/direct_ip /usr/share/passwall2/domains_excluded \
         /usr/share/v2ray/geoip.dat /usr/share/v2ray/geosite.dat "$asset/geoip.dat" "$asset/geosite.dat"; do
         [ ! -e "$path" ] || printf '%s\n' "$path"
@@ -626,6 +632,7 @@ apply() {
     done
     restore_configs || fail 'Configuration restoration failed; retain the backup.'
     RESTORED=1
+    [ -x /etc/init.d/passwall2 ] || fail 'Missing PassWall2 service after APK transaction.'
     has_nftset || fail 'dnsmasq does not report nftset after installation.'
     if [ "$ADD_FIREWALL" = 1 ]; then
         # Required upstream integration, only an absent, application-owned section.
@@ -669,6 +676,13 @@ apply() {
             timeout 60 "/etc/init.d/$svc" stop || fail "Cannot preserve stopped state: $svc"
         fi
     done < "$WORK/services"
+    if [ "$DNS_CHANGE" = 0 ] && grep -Eq '^dnsmasq[|][01][|]1$' "$WORK/services"; then
+        /etc/init.d/dnsmasq running >/dev/null 2>&1 || fail 'Previously running dnsmasq has stopped.'
+    fi
+    apk --no-network list --installed --manifest > "$WORK/installed-after"
+    awk '$1 ~ /^luci-i18n-passwall2-/ {print}' "$WORK/installed-before" | sort > "$WORK/languages-before"
+    awk '$1 ~ /^luci-i18n-passwall2-/ {print}' "$WORK/installed-after" | sort > "$WORK/languages-after"
+    cmp -s "$WORK/languages-before" "$WORK/languages-after" || fail 'Unexpected PassWall2 localization change. Inspect installed packages.'
     MAINTENANCE=0
     if [ -L "$LAST" ] || [ -d "$LAST" ]; then
         fail 'Cannot rotate backup safely.'
@@ -954,7 +968,7 @@ main() {
     review_plan
     space_check
     printf '\nПлан установки из подписанного APK-репозитория:\n'
-    cat "$WORK/plan"
+    awk -F '|' '{printf "  %s %s (%s)\n", $1, $2, $3}' "$WORK/actions"
     [ "$DNS_CHANGE" = 0 ] || info 'Внимание: для nftset обычный dnsmasq будет заменён на dnsmasq-full; DHCP-конфигурация будет сохранена.'
     [ "$ADD_FIREWALL" = 0 ] || info 'Будет добавлен отсутствующий firewall.passwall2 include.'
     printf '\nПрименить план? [y/N]: '

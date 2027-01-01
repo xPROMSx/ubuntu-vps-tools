@@ -248,6 +248,10 @@ elif command == 'apk':
         if 'luci-app-passwall2' in touched:
             for svc in ('passwall2', 'passwall2_server'):
                 state['services'][svc]['enabled'] = True
+        if state.get('unexpected_language'):
+            installed['luci-i18n-passwall2-ru'] = '1.0-r1'
+        if state.get('dns_lost'):
+            state['services']['dnsmasq']['running'] = False
         if state.get('other_change'):
             (root / 'etc/config/network').write_text('external edit\n')
         if 'dnsmasq-full' in touched:
